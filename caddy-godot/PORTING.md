@@ -13,8 +13,9 @@ godot --headless --path caddy-godot res://tests/movement_check.tscn
 
 `movement_check` asserts the ported car reproduces the Unreal tuning: top speed,
 0→20 time, drift/grip steering rates, lateral friction retention, reverse
-steering hysteresis, control lock, arcade wall glide, every brake-dash phase
-transition, impact tiers and damage, and the knockback/stagger reactions. It
+steering hysteresis, control lock, arcade wall glide, the attack cone
+transition, the swing clash, impact tiers, and the knockback/stagger reactions.
+It
 exits non-zero on failure. Pass `-- --verbose-checks` to log each check to
 `user://check_progress.log` as it starts, which is how you locate a hang —
 Godot's stdout is block-buffered when piped, so `print` shows nothing until exit.
@@ -39,9 +40,10 @@ players claim a seat, one per device, then any of them starts the match.
 | Move intent (aim) | WASD | Left stick |
 | Accelerate | Shift | RT, A |
 | Brake / reverse | Q | LT, B |
-| Brake-dash (hold to charge, release to fire) | Space | X |
+| Light attack / swat (tap; hold is reserved for the heavy) | Space | X |
 | Grip (tuning aid) | J | LB |
 | Debug menu | F1 | |
+| Hitbox overlay (attack cones and hurtboxes) | F4 | |
 | Next / previous handling preset | F2 / F3 | |
 | Toggle fullscreen | F11 / Alt+Enter | |
 | Reset the whole field (revives everyone) | R | |
@@ -108,8 +110,8 @@ The rig still supports the chase behaviour: with `center_bias = 0` and
 `fit_ground_radius = 0` it is the original single-player camera, look-ahead and
 lateral roll included, which is what `test_track.tscn` uses.
 
-Keyboard accelerate is **Shift only**: the dash took Space, and the two cannot
-share a key.
+Keyboard accelerate is **Shift only**: the attack took Space, and the two
+cannot share a key.
 
 ## Online multiplayer (Steam)
 
@@ -205,8 +207,13 @@ Two continuous layers ease toward a target every frame (acceleration
 squash/stretch, lateral lean, engine idle wobble). Two one-shot layers run an
 eased envelope and add on top:
 
-- **Dash** — anticipation squash that builds with charge alpha, then a stretch
-  along the length axis on release, scaled by how long it was held.
+- **Swing** — a stretch along the length axis fired when the attack's cone goes
+  live (not on wind-up, so it reads as the swat connecting), a heavy popping
+  harder than a light. The anticipation squash and tail-swing wiggle that used
+  to build over the dash's charge are now driven by `VehicleAttack.hold_alpha()`
+  — the hold toward the **heavy**. The light swat has a 0.06 s wind-up with
+  nothing to charge, so with no heavy configured that layer sits dormant at
+  zero. Its tuned values are kept rather than deleted for exactly that reason.
 - **Impact** — squash along whichever local axis took the hit, bulging across it,
   plus a position and rotation kick. The hit direction is stored in *local* space
   so the squash follows the body as it spins out.
@@ -223,11 +230,19 @@ with an analytic fallback.
 Car-on-car impacts are decided by an explicit, visible rule rather than by tick
 order. Every car sits in one of three momentum states
 (`scripts/combat/vehicle_momentum.gd`); **the higher state wins the contest
-outright and takes no damage at all**, and equal states are a CLASH where both
-sides pay a reduced price and spin out.
+outright and is handed nothing at all**, and equal states are a CLASH where both
+sides are shoved and spin out.
 
-Momentum = speed picks a base tier, a genuine slide raises it one, an active dash
-forces the top. It uses **lateral slip, not `is_drifting`** — with grip unheld,
+What a contest decides is **who gets shoved**, not who takes damage: collisions
+deal none (see “Collisions do not damage” below). The winner plows through while
+the loser is knocked back and spun, so the momentum tier is now a knockback
+modifier and a positioning tool rather than a damage multiplier.
+
+Momentum = speed picks a base tier and a genuine slide raises it one. **Nothing
+forces the top any more**: the brake-dash used to, and the light attack that
+replaced it deliberately grants no momentum, so being dangerous to collide with
+is now purely a function of how you are driving. A parked car swinging stays at
+LOW, and the harness asserts it. It uses **lateral slip, not `is_drifting`** — with grip unheld,
 the default and the shipping feel, `is_drifting` is always true and says nothing
 about commitment. The same flaw was quietly making the 1.1x
 `drifting_impact_multiplier` a constant on every hit ever landed; that is fixed by
@@ -309,6 +324,237 @@ dwell, so a knockback still rolls.
 `tests/coast_probe.tscn` reproduces all five cases and prints the angle between
 velocity and the nose; `_check_sideways_deceleration` guards it in the suite.
 
+## Light attack
+
+The brake-dash is **removed**. In its place, on the same node slot and the same
+button, is a cone attack: `scripts/combat/vehicle_attack.gd`.
+
+Why this is a bigger change than a swap: the dash never dealt damage. It pinned
+the car to HIGH momentum (`dash_forces_high`) and multiplied collision score
+(`skill_dash_impact_multiplier`), then let the contest do the work — mobility
+that won fights indirectly. The swat does the opposite. It deals damage directly
+and grants **no** momentum, so a cornered car has an answer to someone circling
+at speed instead of needing more speed of its own.
+
+`STARTUP → ACTIVE → RECOVERY`, run over an `AttackMove` resource. The state
+machine knows nothing about light or heavy beyond which resource it was handed,
+which is what makes the heavy a resource rather than a rewrite.
+
+| | light (`attack_default.tres`) |
+|---|---|
+| reach | 3.8 m from the car's **centre** (body is 2.3 m, so ~2.65 m past the bumper) |
+| cone | ±60°, a 120° sweep off the nose |
+| area | from the bumper (`inner_reach` 1.15 m) out to the reach, across the cone |
+| hurtbox | the car's real collision box, 1.4 × 2.3 m, rotated with it |
+| wall | bounces the swinger off a wall in reach, LIGHT tier, once per swing |
+| startup / active / recovery | 0.06 / 0.09 / 0.14 s |
+| cooldown | 0.32 s on top of recovery |
+| damage | 50, i.e. 20 clean swats against the default 1000 max_health |
+| reaction | borrows the LIGHT tier's knockback; no stagger, matching `stagger_on_light` |
+
+Five things worth knowing:
+
+- **Hits are shape against shape.** `scripts/combat/attack_area.gd` builds the
+  attack area (an annular sector, bumper to reach) and the target's hurtbox
+  (its real `BoxShape3D`, rotated with the car), and a hit is the two
+  overlapping — `Geometry2D.intersect_polygons`, which clips exactly and works
+  on integers inside, so a prediction rewind gets the same answer. The hit's
+  position is the centre of that overlap, which is where the sparks land.
+  History: the cone first tested only the target's centre point, so the slash
+  could visibly cover a car and still miss; then a 0.7 m circle, which was
+  too short at the nose and tail of a 2.3 m car. A car nose-on at 4.7 m is
+  now hit and the same car side-on is not, which only a box gets right.
+  `AttackTuning.hurtbox_padding` grows the box for a more forgiving swat.
+- **The cone is measured against the facing captured at swing start**, not live
+  facing, so the hitbox cannot be steered around mid-swing.
+- **Targets are found by walking the `vehicles` group**, not by sweeping a shape.
+  A prediction rewind re-runs these same frames and has to reach the same answer,
+  and a group walk is deterministic where a physics query is not guaranteed to be.
+- **Each car is hit at most once per swing.** Without the already-hit set the cone
+  would deal its damage on every frame it stayed live and delete a car instantly.
+- **A hit is an `ImpactEvent`** — the same type a collision produces — handed to
+  the target's `VehicleCombat`. That is deliberate: the tuned knockback, stagger
+  and Smash-style DI all apply with no second code path. `effective_normal_speed`
+  and `impact_score` stay 0, because a swing has no closing speed and the move
+  states its damage outright instead of deriving it from one.
+
+Only the host deals the damage, mirroring `ClashArbiter.report`; clients run the
+swing locally for the feel layer and HUD and take health from snapshots.
+
+### Light on press, heavy on hold
+
+Deadlock's melee shape. The light fires **on press**, so a swat costs no input
+latency; holding past `hold_seconds_for_heavy` (0.22) is what asks for the heavy,
+which fires on release.
+
+The consequence, stated plainly because it is a design call and not an oversight:
+**a heavy is always preceded by its light.** Moving the light to release would fix
+that at the cost of making every swat 0.22 s later. That is a call worth making
+when the heavy's numbers exist, not before — so `tuning.heavy` ships as `null`,
+and with no heavy configured a hold does nothing beyond the light that already
+fired. The harness proves the heavy path anyway, by configuring one at runtime
+and checking it runs through the same state machine.
+
+A press that cannot fire yet is buffered for `input_buffer_seconds` (0.12) rather
+than dropped, so mashing at the end of recovery still connects.
+
+### Collisions do not damage
+
+`ImpactTuning.enable_collision_damage` is **off**. Crashing into someone still
+fires the event, still scores a tier, still shoves, still staggers and still
+settles the momentum contest — it just never takes health. The swat is the only
+source of damage in the game.
+
+**The shove scales with closing speed.** It used to read the tier table, and
+the tier is scored off closing speed with HEAVY starting at 9.8 m/s — two cars
+at 5 m/s each. So nearly every real bump got the heavy shove, 13.2 m/s held for
+0.4 s, **~5.3 m whatever the speed**. Collisions now ramp instead
+(`CombatTuning`, "Knockback - Collisions"):
+
+| closing speed | shove |
+|---|---|
+| 4 m/s | 0.41 m |
+| 8 m/s | 0.67 m |
+| 15 m/s | 1.25 m |
+| 25 m/s | 2.39 m |
+| 28 m/s and up | 2.80 m (cap) |
+
+Speed ramps 3 → 10 m/s and duration 0.12 → 0.28 s between 3 and 28 m/s of
+closing, so the shove (speed × duration) grows faster than linearly: gentle
+bumps stay gentle and only real rams travel. One car at top speed into a parked
+car closes at 22 m/s. `ImpactEvent.from_collision` is what routes a bump onto
+the ramp; swats, clashes and wall bounces still read the tier tables, and the
+tier still picks a bump's carry and stagger.
+
+Online, `_rpc_impact` now carries the closing speed, the collision flag and
+the forced direction, so the owner launches on the host's numbers from the
+first frame instead of the tier table until the DI answer corrects it.
+
+This changed less than it sounds like. Collision damage was already nearly
+irrelevant against 1000 health: a 10 m/s light hit dealt
+`10 × 1.2 × 0.65 ≈ 7.8`, so ~128 of them per kill. Collisions were never killing
+anyone; the swat is the first thing in the game that actually can.
+
+What it touched:
+
+- **`ImpactAdjudicator.adjudicate`** computes no damage, and the
+  `require_positive_final_damage` gate is skipped with it — with nothing to deal,
+  that gate would have rejected every hit, so a collision now qualifies on its
+  score alone. The ported UE formula is kept dormant rather than deleted: one
+  checkbox brings it back, and the harness asserts that it returns the same
+  22.32 hp it always did for a 12 m/s heavy.
+- **`ClashArbiter`'s damage ratios are dormant.** `winner_damage_ratio` and
+  `clash_damage_ratio` scale a figure that is now zero. The winner is spared
+  because it is handed no *reactions*, which is the whole of its reward.
+- **`VehicleCombat.impact_applied`** is new, and online reaction replay now hangs
+  off it instead of `damage_taken`. This was the one real break: the host told
+  clients to replay a knockback whenever a car *lost health*, so with collisions
+  dealing none, no client would ever have seen a collision shove its own car.
+
+The checks for the contest moved with it — they read knockback rather than
+health, because knockback is what the contest now produces.
+
+### Swinging into a wall
+
+A swing whose cone reaches a wall **bounces the swinger off it**: a knockback
+straight out along the wall's normal, borrowed from the move's `wall_bounce_tier`
+(LIGHT by default: 6.2 m/s for 0.12 s), no damage, no stagger. Once per swing,
+and it ends the swing and charges the cooldown, like a clash — otherwise a
+free re-swing would turn a wall into a trampoline.
+
+Walls are found with seven rays fanned across the cone at the car's own height,
+rather than the group walk cars use, because walls are physics geometry rather
+than a group. They are static, so a prediction rewind still reaches the same
+answer. Cars are excluded from the rays — they are the car scan's business — and
+the car scan runs first, so a car pinned against a wall still takes the hit
+before the swinger bounces away. The bounce gets a light beat in `ImpactFx`
+(`swing_wall_emphasis_scale`, 0.6) so it reads as a strike landing rather than
+the car glitching backwards.
+
+A bounce has no attacker to be launched away from, so `ImpactEvent` gained
+`knockback_direction`, which overrides the away-from-attacker launch when set.
+
+### Hitbox overlay (F4)
+
+`scripts/debug/hitbox_debug.gd`, autoload `HitboxDebug`. Every shape comes from
+`AttackArea`, the same geometry the hit scan and the draw check test, so what
+is drawn is exactly what is tested:
+
+- **attack areas** — along the captured swing direction while a swing runs,
+  along the nose while idle, so the idle outline previews where a swing would
+  land. Dim while ready, amber in the wind-up, red while live, grey in recovery.
+- **hurtboxes** — each car's real collision box, **red while it sits inside
+  someone's live area**, through the same `contact_point` the scan calls. That
+  is the point of it: a miss can be told apart from a hit that should have
+  landed.
+- **draws** — where two committed areas overlap, outlined in white. That
+  overlap is a draw, and its centre is where both cars bounce from.
+
+Lines are thin flat quads rather than `PRIMITIVE_LINES`, which draw one pixel
+wide and vanish at the arena camera's 14 m, and they are drawn without depth
+test so nothing on the floor hides them. `tests/swing_arc_probe.tscn` renders
+it in the real arena as `user://swing_arc_probe/hitboxes.png`.
+
+### Swing against swing
+
+Two swings whose **attack areas overlap** are a **draw** (called a clash in the
+code): neither lands, neither takes damage, both freeze, then each bounces away
+from where the areas met. Boomerang Fu resolves melee the same way, and it is
+what stops the swat being a pure race — closing on someone who is also swinging
+costs you the ground you just took instead of handing 50 hp to whoever pressed
+first.
+
+The rule is the two areas meeting, nothing more — `VehicleAttack._check_clash`,
+run before the hit scan on every live frame, so a draw always beats a hit. It
+used to need each car's *body* inside the other's cone, which meant two swats
+thrown from 6 m apart overlapped visibly in the middle and did nothing at all.
+Now they draw.
+
+- Both swings must be **committed** — `is_committed()`, wind-up *or* live.
+- **The bounce leaves from the contact point**, the centre of the overlap, via
+  `ImpactEvent.knockback_direction`. Nose to nose that is straight apart; a
+  glancing draw sends each car off at the angle the areas met at (12.5° off
+  the straight line in the harness's glancing case).
+- **The areas start at the bumper**, not the car's centre. With the area
+  reaching back to the centre, a car swinging *away* from someone right behind
+  it would draw instead of being hit. Starting at the bumper keeps that to
+  point-blank only: a swinger whose centre is within 2.65 m of the attacker's
+  — a bumper gap under 0.35 m — still overlaps and draws. Past that, a swat
+  from behind lands in full.
+
+**How a draw looks** is deliberately nothing like a hit (`ImpactFx`, "Draw"
+group): a hit is a warm spiky ring that expands; a draw is a cold white
+**clank glint**, a star of thin blades that flares and pinches out, plus cold
+sparks. Both cars and both slashes **freeze** for `clash_freeze` (0.14 s,
+against a light swat's 0.03) — each slash holds where it met the other blade
+instead of sweeping through it (`SwingArc.interrupt`). The glint runs on real
+time so it flares *through* the freeze; the knockback starts underneath the
+freeze, so the bounce is what ends it.
+
+Two details that are not arbitrary:
+
+- **Committed, not striking.** Using the live cone only would have made the clash
+  almost unreachable and tick-order-dependent. Two cars pressing on the same
+  frame both go live on the same frame, and whichever `_physics_process` ran
+  first would simply hit the other out of its wind-up — tree order, which is
+  spawn order, which is player number. Exactly the bias `ClashArbiter` exists to
+  keep out of collisions. Counting the wind-up makes the window symmetric and
+  roughly ±0.08 s wide, which is a window a player can actually aim for.
+- **A clash charges both cooldowns.** `abort_to_ready` deliberately leaves
+  cooldowns alone, so the clash sets them itself. Without that, two players
+  leaning on the button would clash again on the very next frame, forever.
+
+The push borrows `AttackTuning.clash_reaction_tier` (MEDIUM by default, so a
+clash pops harder than a light swat connecting) from the same `CombatTuning`
+knockback tables everything else uses, and it goes through `receive_impact`, so
+the tuned speed, duration, carry and DI all apply. No stagger: a clash is a
+stand-off, not a punish, and spinning both cars out would read as a double loss
+rather than a reset.
+
+Both swings end inside the clash itself rather than waiting for the knockback to
+interrupt them, so a client — which predicts the swing but leaves the shove to
+the host — sees the swing stop at the same moment the host does.
+
 ## Combat pacing
 
 `tests/combat_probe.tscn` reports, per tier, the input lock, the distance
@@ -373,7 +619,9 @@ The hit player then bends the result with **Smash Bros-style DI**
 
 ## Hit emphasis
 
-Three systems layered on top of the mesh deformation, all scaled by impact tier:
+Three systems layered on top of the mesh deformation, all scaled by impact tier.
+A swat and a swing clash get the same treatment a collision does — see “What
+doses the emphasis” below.
 
 - **`scripts/fx/hit_stop.gd`** (autoload `HitStop`) — a near-freeze followed by an
   eased slow-motion tail. It must be a single owner: four cars colliding in one
@@ -411,9 +659,45 @@ wiggle, and the wiggle itself accelerates from `charge_wiggle_base_hz` to
 `charge_wiggle_max_hz`. The tail swing yaws the body and shoves it laterally
 *against* that yaw, so the nose stays roughly planted and the back end swings.
 
-`ImpactFx` doses these once per hit. It listens to the *scored* car-on-car hit
-(`ImpactAdjudicator.impact_dealt`) for the full treatment, and separately to wall
-contact for sparks and a little shake — a wall scrape must never freeze the match.
+### What doses the emphasis
+
+`ImpactFx` doses all of it, once per hit, from four sources:
+
+| source | weight |
+|---|---|
+| `ClashArbiter.contest_resolved` | full, scaled by closing speed and by who lost |
+| `VehicleAttack.swing_connected` | full, scaled by the move's reaction tier × `swing_emphasis_scale` |
+| `VehicleAttack.swing_clashed` | its own beat: `clash_freeze` 0.14 s, clank glint, cold sparks, slashes held |
+| `ArcadeVehicle.blocking_collision` | sparks and a little shake — a wall scrape must never freeze the match |
+
+`ImpactAdjudicator.impact_dealt` is **not** a fifth source. It is the
+notification bus: `ClashArbiter._announce` and `VehicleAttack._announce` both
+re-emit it so the debug readout sees every hit, and `ImpactFx._on_impact_dealt`
+skips car targets so the emphasis is never dosed twice. Keep that in mind before
+hanging anything that *acts* off `impact_dealt`.
+
+Once-per-hit is handled differently for each, because the signals differ in
+shape:
+
+- `contest_resolved` is global and reaches **every** car's `ImpactFx`, so it is
+  gated with `if vehicle != first`.
+- `swing_connected` fires only on the **attacker**, so it needs no gate — but
+  the car that took the swat cannot hear it, so the attacker reaches across via
+  `_fx_for(target).play_body_impact(...)` to deform it. The attacker also feels
+  its own swat, at `swing_attacker_pulse_scale` (0.3) of the target's.
+- `swing_clashed` fires on **both** cars, so the global beat is gated to the
+  lower instance id. Each car still deforms on its own mesh, away from the point
+  between them.
+
+A swing has no closing speed, so `swing_pulse_speed` / `clash_pulse_speed` give
+the deformation layer an equivalent one, in m/s against the same
+`impact_speed_for_max_pulse` (12) a collision reads against.
+
+Online, the host broadcasts both (`_rpc_swing`, `_rpc_swing_clash`) the way
+`_rpc_contest` already does for collisions, because only the host runs cone
+detection for every car — without them a client would watch a remote player's
+swat land in silence. The owner predicted its own swing and already played the
+emphasis, so each rpc skips the slots that did.
 
 ## Debug menu
 
@@ -506,8 +790,6 @@ surface normal per contact — at 64 segments the normal turns 5.6° per joint.
 |---|---|
 | `scripts/vehicle/arcade_vehicle.gd` | `UArcadeVehicleMovementComponent` — gas, handling, drift, reverse steering, arcade wall glide |
 | `scripts/vehicle/vehicle_tuning.gd` | `UCaddyVehicleTuningDataAsset` — Gas, Handling, Collision configs |
-| `scripts/vehicle/brake_dash_skill.gd` | `UCaddyVehicleSkillComponent` + `UCaddyVehicleBrakeDashAbility` |
-| `scripts/vehicle/skill_tuning.gd` | `FCaddyVehicleBrakeDashSkillConfig` |
 | `scripts/vehicle/vehicle_collision_event.gd` | the `Attr.Collision.*` HitRegister attribute payload |
 | `scripts/combat/impact_adjudicator.gd` | `UHRN_AdjudicateVehicleCollision` + `UHRN_EmitVehicleCollisionGameplayEvents` |
 | `scripts/combat/impact_tuning.gd` | those two nodes' config, plus the gates from `FCaddyVehicleCollisionHitRegisterConfig` |
@@ -557,6 +839,9 @@ surface normal per contact — at 64 segments the normal turns 5.6° per joint.
 - **Camera yaw is world-fixed at 0**, matching the Unreal boom's
   `SetUsingAbsoluteRotation(true)`. This is load-bearing: move intent is
   camera-relative, so rotating `CameraRig` rotates the control scheme.
+- **The brake-dash is gone, replaced by a light attack.** See the section below.
+  What follows described the dash while it existed, and is kept because the
+  reasoning still explains the shape of what replaced it.
 - **One brake-dash state machine, not two.** Unreal ran the same Ready → Braking
   → Charging → Dashing logic in both `UCaddyVehicleSkillComponent::TickComponent`
   and `UCaddyVehicleBrakeDashAbility` on a 120 Hz GAS timer, selected by

@@ -13,6 +13,12 @@ extends Node
 ## the same for both sides no matter who reports the contact, so closing speed is
 ## a property of the crash rather than of the tick order.
 ##
+## What a contest decides, now that collisions deal no damage, is who gets
+## shoved: the higher momentum tier plows through untouched while the lower one
+## is knocked back and spun, and equal tiers shove each other apart. The damage
+## ratios below are dormant until ImpactTuning.enable_collision_damage goes back
+## on.
+##
 ## No class_name: Godot rejects a global class that shadows an autoload name,
 ## same as PlayerRoster and HitStop.
 
@@ -39,9 +45,11 @@ signal contest_resolved(
 
 @export var enabled: bool = true
 ## Damage the winner takes, as a fraction of what it would have taken. 0 means a
-## clean win. Raise toward 0.25 if winning proves too safe.
+## clean win. Dormant while collision damage is off -- the winner is spared by
+## being handed no reactions either, which is the whole of its reward now.
 @export_range(0.0, 1.0) var winner_damage_ratio: float = 0.0
-## Damage each side takes on an equal-momentum clash.
+## Damage each side takes on an equal-momentum clash. Also dormant while
+## collision damage is off; a clash is then a mutual shove.
 @export_range(0.0, 1.0) var clash_damage_ratio: float = 0.85
 ## Minimum seconds between resolutions for the same pair, replacing the
 ## per-attacker cooldown that used to live on ImpactAdjudicator.
@@ -165,7 +173,6 @@ func _score(
 	collision.target_speed = velocity_at_frame_start(target).length()
 	collision.target_is_vehicle = true
 	collision.is_drifting = _is_sliding(attacker)
-	collision.is_skill_dashing = attacker.skill_dashing
 	return adjudicator.adjudicate(collision)
 
 
@@ -190,7 +197,7 @@ func _resolve(
 	var b_tier := tier_of(b)
 
 	if a_tier == b_tier:
-		# Equal momentum: nobody wins, both pay a reduced price, both spin out.
+		# Equal momentum: nobody wins, both are shoved, both spin out.
 		_apply(b, a_impact, clash_damage_ratio, true)
 		_apply(a, b_impact, clash_damage_ratio, true)
 		# Announced once, not once per side, or the shared effects double up.
@@ -203,7 +210,7 @@ func _resolve(
 	var winner_impact := a_impact if winner == a else b_impact
 	var loser_impact := b_impact if winner == a else a_impact
 
-	# Winner walks away clean; loser takes the full hit plus stagger.
+	# Winner plows through untouched; loser takes the shove and the spin.
 	_apply(loser, winner_impact, 1.0, true)
 	_apply(winner, loser_impact, winner_damage_ratio, false)
 	_announce(winner_impact)
@@ -243,7 +250,8 @@ func _apply(
 	scaled.normal = impact.normal
 	scaled.position = impact.position
 	scaled.was_drifting = impact.was_drifting
-	scaled.was_skill_dashing = impact.was_skill_dashing
+	scaled.from_collision = impact.from_collision
+	scaled.knockback_direction = impact.knockback_direction
 	scaled.apply_knockback = impact.apply_knockback and allow_reactions
 	scaled.apply_stagger = impact.apply_stagger and allow_reactions
 	combat.receive_impact(scaled)

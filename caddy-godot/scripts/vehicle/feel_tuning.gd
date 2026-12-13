@@ -70,19 +70,26 @@ extends Resource
 ## Outline thickness in metres at full strength.
 @export var impact_outline_grow: float = 0.13
 
-@export_group("Dash release")
-@export var enable_dash_pulse: bool = true
-## Stretch along the length axis on release, squashing width and height.
-@export var dash_pulse_stretch: float = 0.5
-@export var dash_pulse_duration: float = 0.38
-@export_range(0.02, 0.9) var dash_attack: float = 0.1
+@export_group("Swing")
+@export var enable_swing_pulse: bool = true
+## Stretch along the length axis as the cone goes live, squashing width and
+## height. This is the swat connecting, so it fires on ACTIVE, not wind-up.
+@export var swing_pulse_stretch: float = 0.5
+@export var swing_pulse_duration: float = 0.38
+@export_range(0.02, 0.9) var swing_pulse_attack: float = 0.1
 ## Optional override. X is normalised pulse time, Y is strength.
-@export var dash_pulse_curve: Curve
+@export var swing_pulse_curve: Curve
 
-@export_group("Dash charge")
+@export_group("Heavy hold")
+## The wiggle and compression below are driven by VehicleAttack.hold_alpha(),
+## the hold toward the HEAVY attack. The light swat is a 0.06 s wind-up with
+## nothing to charge, so with no heavy configured hold_alpha stays 0 and this
+## whole layer is dormant -- which is why these tuned values are kept rather
+## than deleted.
+##
 ## Compression that builds while charging, so the release has something to
 ## release from. Driven through an ease so it loads late rather than linearly.
-@export var dash_charge_squash: float = 0.28
+@export var hold_charge_squash: float = 0.28
 ## Peak yaw wiggle at full charge, in degrees.
 @export var charge_wiggle_max_deg: float = 11.0
 ## Wiggle rate at the start of the charge, in Hz.

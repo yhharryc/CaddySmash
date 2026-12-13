@@ -92,6 +92,63 @@ static func shockwave(
 	return ring
 
 
+## Metal on metal, for a draw. Built to read differently from a hit at a glance:
+## a hit is a warm spiky ring that expands, a clank is a hard, cold star of
+## thin light blades that flares and pinches out. Runs on real time rather than
+## game time, so it flares through the hit stop that freezes everything else
+## -- the glint IS the frozen moment.
+static func clank(
+	parent: Node, world_position: Vector3, color: Color, size: float
+) -> MeshInstance3D:
+	var glint := MeshInstance3D.new()
+	glint.name = "ClankGlint"
+	glint.mesh = star_glint_mesh(8, size, size * 0.45, size * 0.07)
+	glint.material_override = _unshaded_material(color, true)
+	glint.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(glint)
+	glint.global_position = world_position + Vector3(0.0, 0.25, 0.0)
+	# Turned so the long blades form an X, never lining up with a car's axes.
+	glint.rotation.y = PI * 0.25
+	glint.scale = Vector3.ONE * 0.25
+
+	var tween := glint.create_tween()
+	tween.set_ignore_time_scale(true)
+	tween.tween_property(glint, "scale", Vector3.ONE, 0.05).set_trans(
+		Tween.TRANS_EXPO
+	).set_ease(Tween.EASE_OUT)
+	tween.tween_interval(0.08)
+	# Pinches thin along its blades as it dies, rather than shrinking evenly,
+	# which is what makes it read as a glint instead of a fading decal.
+	tween.tween_property(glint, "scale", Vector3(0.05, 1.0, 1.3), 0.16).set_trans(
+		Tween.TRANS_EXPO
+	).set_ease(Tween.EASE_IN)
+	tween.parallel().tween_property(
+		glint.material_override, "albedo_color:a", 0.0, 0.16
+	).set_trans(Tween.TRANS_EXPO).set_ease(Tween.EASE_IN)
+	tween.tween_callback(glint.queue_free)
+	return glint
+
+
+## Flat star of `blades` thin diamonds in the XZ plane, alternating long and
+## short. They overlap at the centre, which is what gives the additive glint
+## its hot core.
+static func star_glint_mesh(
+	blades: int, long_length: float, short_length: float, width: float
+) -> ArrayMesh:
+	var surface := SurfaceTool.new()
+	surface.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var count := maxi(2, blades)
+	for i in count:
+		var angle := TAU * float(i) / float(count)
+		var along := Vector3(sin(angle), 0.0, cos(angle))
+		var across := Vector3(along.z, 0.0, -along.x) * width
+		var length := long_length if i % 2 == 0 else short_length
+		for vertex in [across, along * length, -across, -across, -along * width, across]:
+			surface.set_normal(Vector3.UP)
+			surface.add_vertex(vertex)
+	return surface.commit()
+
+
 ## Flat star-shaped band in the XZ plane: alternating long spikes and short
 ## notches around an inner rim. Built directly on the ground plane so it needs no
 ## rotation, and with UP normals since it renders unshaded anyway.

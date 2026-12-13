@@ -94,8 +94,15 @@ func _ready() -> void:
 		ClashArbiter.contest_resolved.connect(_on_contest_resolved)
 		for slot_index in match_manager.combats:
 			var combat: VehicleCombat = match_manager.combats[slot_index]
-			combat.damage_taken.connect(_on_damage_taken.bind(combat))
+			combat.impact_applied.connect(_on_impact_applied.bind(combat))
 			combat.knockback_redirected.connect(_on_knockback_redirected.bind(slot_index))
+		# Hit emphasis for swings. Only the host runs cone detection for every car,
+		# so without these a client would see a remote player's swat land silently.
+		for slot_index in match_manager.attacks:
+			var attack: VehicleAttack = match_manager.attacks[slot_index]
+			attack.swing_connected.connect(_on_swing_connected.bind(slot_index))
+			attack.swing_clashed.connect(_on_swing_clashed.bind(slot_index))
+			attack.swing_hit_wall.connect(_on_swing_hit_wall.bind(slot_index))
 		_ready_peers[1] = true
 		_try_start()
 	else:
@@ -124,7 +131,7 @@ func _configure_car(slot: PlayerSlot) -> void:
 	for child in vehicle.get_children():
 		if (
 			child is PlayerVehicleDriver
-			or child is BrakeDashSkill
+			or child is VehicleAttack
 			or child is VehicleCombat
 			or child is VehicleMomentum
 			or child is ImpactAdjudicator
@@ -218,7 +225,7 @@ func _host_tick() -> void:
 			slot.index,
 			vehicle,
 			match_manager.combats.get(slot.index),
-			match_manager.skills.get(slot.index),
+			match_manager.attacks.get(slot.index),
 			ClashArbiter.momentum_for(vehicle)
 		)
 		acks.append(_applied_ticks.get(slot.index, -1))
@@ -242,7 +249,10 @@ func _rpc_input(tick: int, frame: PackedFloat32Array) -> void:
 		(slot.device as NetworkInputDevice).push_frame(tick, frame)
 
 
-func _on_damage_taken(_amount: float, impact: ImpactEvent, combat: VehicleCombat) -> void:
+## Every impact the host applied, not just the damaging ones: a collision deals
+## no damage now and a swing clash deals none by design, but both still have to
+## shove the owner's own car on its own machine.
+func _on_impact_applied(impact: ImpactEvent, combat: VehicleCombat) -> void:
 	if impact == null:
 		return
 	var target_index := _slot_index_of(combat.vehicle)
@@ -255,8 +265,30 @@ func _on_damage_taken(_amount: float, impact: ImpactEvent, combat: VehicleCombat
 		impact.normal,
 		impact.position,
 		impact.apply_knockback and combat.is_alive(),
-		impact.apply_stagger and combat.is_alive()
+		impact.apply_stagger and combat.is_alive(),
+		impact.effective_normal_speed,
+		impact.from_collision,
+		impact.knockback_direction
 	)
+
+
+## A swat landed on the host. Broadcast so every machine plays the same emphasis,
+## the way _rpc_contest does for collisions.
+func _on_swing_connected(impact: ImpactEvent, slot_index: int) -> void:
+	_rpc_swing.rpc(slot_index, _slot_index_of(impact.target), impact.tier, impact.position)
+
+
+## Two swings cancelled on the host. VehicleAttack fires this on both cars, so
+## this runs twice and sends one packet per car -- which is what the clients want,
+## since each car has to deform on its own mesh.
+func _on_swing_clashed(other: ArcadeVehicle, position: Vector3, slot_index: int) -> void:
+	_rpc_swing_clash.rpc(slot_index, _slot_index_of(other), position)
+
+
+## A swing bounced off a wall on the host. Broadcast for the emphasis; the
+## bounce itself reaches the owner through the impact replay like any shove.
+func _on_swing_hit_wall(position: Vector3, normal: Vector3, slot_index: int) -> void:
+	_rpc_swing_wall.rpc(slot_index, position, normal)
 
 
 func _on_contest_resolved(
@@ -425,14 +457,13 @@ func _apply_puppet_state(slot_index: int, entry: PackedFloat32Array) -> void:
 		entry, NetVehicleState.FLAG_EXTERNAL_VELOCITY
 	)
 	vehicle.control_locked = NetVehicleState.has_flag(entry, NetVehicleState.FLAG_CONTROL_LOCKED)
-	vehicle.skill_dashing = NetVehicleState.has_flag(entry, NetVehicleState.FLAG_SKILL_DASHING)
 
-	var skill: BrakeDashSkill = match_manager.skills.get(slot_index)
-	if skill != null:
-		skill.apply_network_state(
-			int(entry[NetVehicleState.Field.SKILL_STATE]) as BrakeDashSkill.State,
-			entry[NetVehicleState.Field.SKILL_CHARGE],
-			entry[NetVehicleState.Field.SKILL_COOLDOWN]
+	var attack: VehicleAttack = match_manager.attacks.get(slot_index)
+	if attack != null:
+		attack.apply_network_state(
+			int(entry[NetVehicleState.Field.ATTACK_STATE]) as VehicleAttack.State,
+			int(entry[NetVehicleState.Field.ATTACK_KIND]) as VehicleAttack.Kind,
+			entry[NetVehicleState.Field.ATTACK_COOLDOWN]
 		)
 
 	var momentum := ClashArbiter.momentum_for(vehicle)
@@ -510,7 +541,10 @@ func _rpc_impact(
 	normal: Vector3,
 	position: Vector3,
 	knockback: bool,
-	stagger: bool
+	stagger: bool,
+	closing_speed: float,
+	from_collision: bool,
+	knockback_direction: Vector3
 ) -> void:
 	# Only our own car simulates here; puppets get the result via snapshots.
 	if target_index != local_slot_index or not (knockback or stagger):
@@ -527,6 +561,12 @@ func _rpc_impact(
 	impact.position = position
 	impact.apply_knockback = knockback
 	impact.apply_stagger = stagger
+	# A collision's shove scales with closing speed and a wall bounce is aimed by
+	# the wall, so both have to arrive or the owner launches on the wrong numbers
+	# until the host's DI answer corrects it.
+	impact.effective_normal_speed = closing_speed
+	impact.from_collision = from_collision
+	impact.knockback_direction = knockback_direction
 	combat.apply_reactions(impact)
 
 
@@ -576,6 +616,59 @@ func _rpc_contest(
 		closing_speed,
 		position
 	)
+
+
+## Replays a landed swat so its hit stop, shake, deformation and sparks fire here
+## too, through the same ImpactFx path as offline. The owner ran cone detection
+## itself and already played all of it, so its own swings are skipped.
+@rpc("authority", "call_remote", "reliable")
+func _rpc_swing(
+	attacker_index: int, target_index: int, tier: int, position: Vector3
+) -> void:
+	if attacker_index == local_slot_index:
+		return
+	var attack: VehicleAttack = match_manager.attacks.get(attacker_index)
+	var attacker: ArcadeVehicle = match_manager.vehicles.get(attacker_index)
+	var target: ArcadeVehicle = match_manager.vehicles.get(target_index)
+	if attack == null or attacker == null or target == null:
+		return
+
+	var impact := ImpactEvent.new()
+	impact.attacker = attacker
+	impact.target = target
+	impact.tier = tier as ImpactTier.Value
+	impact.position = position
+	# Rebuilt from the two positions rather than sent: the puppets are already
+	# following the host's snapshots, so this is the same answer for one less float
+	# per packet.
+	var normal := target.global_position - attacker.global_position
+	normal.y = 0.0
+	impact.normal = normal.normalized()
+	attack.swing_connected.emit(impact)
+
+
+## Replays a swing clash. Skipped whenever this machine's own car is in it: the
+## owner predicted the clash from its own cone and played both halves already.
+@rpc("authority", "call_remote", "reliable")
+func _rpc_swing_clash(slot_index: int, other_index: int, position: Vector3) -> void:
+	if slot_index == local_slot_index or other_index == local_slot_index:
+		return
+	var attack: VehicleAttack = match_manager.attacks.get(slot_index)
+	var other: ArcadeVehicle = match_manager.vehicles.get(other_index)
+	if attack == null or other == null:
+		return
+	attack.swing_clashed.emit(other, position)
+
+
+## Replays a wall bounce's emphasis. The owner found the wall with its own rays
+## and already played it.
+@rpc("authority", "call_remote", "reliable")
+func _rpc_swing_wall(slot_index: int, position: Vector3, normal: Vector3) -> void:
+	if slot_index == local_slot_index:
+		return
+	var attack: VehicleAttack = match_manager.attacks.get(slot_index)
+	if attack != null:
+		attack.swing_hit_wall.emit(position, normal)
 
 
 @rpc("authority", "call_remote", "reliable")

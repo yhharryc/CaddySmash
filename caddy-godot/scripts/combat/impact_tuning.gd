@@ -32,9 +32,13 @@ extends Resource
 ## UE DriftingImpactMultiplier 1.10 - sliding into someone hits harder.
 @export var drifting_impact_multiplier: float = 1.1
 ## UE SkillDashImpactMultiplier 1.60 - the dash is the payoff move.
-@export var skill_dash_impact_multiplier: float = 1.6
 
 @export_group("Damage")
+## Collisions deal no damage. They still fire the event, shove, stagger and
+## settle the momentum contest -- the swat is the only thing that takes health
+## off. Everything below is the velocity-scaled formula that used to run, kept
+## dormant rather than deleted so putting it back is one checkbox.
+@export var enable_collision_damage: bool = false
 ## UE DamageByNormalImpactSpeed 0.012 per cm/s.
 @export var damage_by_normal_impact_speed: float = 1.2
 ## UE DamageBias 0.0.

@@ -21,7 +21,7 @@ var throttle := 0.0
 var brake := 0.0
 ## 0 is the car's default drifty state, 1 is full grip.
 var grip := 0.0
-var skill_pressed := false
+var attack_pressed := false
 
 
 static func make(
@@ -30,7 +30,7 @@ static func make(
 	p_throttle: float,
 	p_brake: float,
 	p_grip: float,
-	p_skill: bool
+	p_attack: bool
 ) -> VehicleInput:
 	var input := VehicleInput.new()
 	input.tick = p_tick
@@ -38,7 +38,7 @@ static func make(
 	input.throttle = p_throttle
 	input.brake = p_brake
 	input.grip = p_grip
-	input.skill_pressed = p_skill
+	input.attack_pressed = p_attack
 	return input
 
 
@@ -50,7 +50,7 @@ func to_dict() -> Dictionary:
 		"th": throttle,
 		"b": brake,
 		"g": grip,
-		"k": skill_pressed,
+		"k": attack_pressed,
 	}
 
 
@@ -66,7 +66,7 @@ static func from_dict(data: Dictionary) -> VehicleInput:
 
 
 func copy() -> VehicleInput:
-	return VehicleInput.make(tick, move_stick, throttle, brake, grip, skill_pressed)
+	return VehicleInput.make(tick, move_stick, throttle, brake, grip, attack_pressed)
 
 
 ## Ignores the tick: this asks whether the driver did the same thing, which is
@@ -78,12 +78,12 @@ func matches(other: VehicleInput) -> bool:
 		and is_equal_approx(throttle, other.throttle)
 		and is_equal_approx(brake, other.brake)
 		and is_equal_approx(grip, other.grip)
-		and skill_pressed == other.skill_pressed
+		and attack_pressed == other.attack_pressed
 	)
 
 
 func describe() -> String:
 	return (
 		"t%d stick(%.2f, %.2f) thr %.2f brk %.2f grip %.2f%s"
-		% [tick, move_stick.x, move_stick.y, throttle, brake, grip, "  SKILL" if skill_pressed else ""]
+		% [tick, move_stick.x, move_stick.y, throttle, brake, grip, "  ATTACK" if attack_pressed else ""]
 	)

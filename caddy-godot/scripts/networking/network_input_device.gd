@@ -20,7 +20,7 @@ var _move := Vector2.ZERO
 var _throttle := 0.0
 var _brake := 0.0
 var _grip := 0.0
-var _skill := false
+var _attack := false
 
 
 static func for_peer(owner_peer_id: int, owner_name: String) -> NetworkInputDevice:
@@ -44,7 +44,7 @@ func push_frame(tick: int, frame: PackedFloat32Array) -> bool:
 	_throttle = clampf(frame[NetVehicleState.InputField.THROTTLE], 0.0, 1.0)
 	_brake = clampf(frame[NetVehicleState.InputField.BRAKE], 0.0, 1.0)
 	_grip = clampf(frame[NetVehicleState.InputField.GRIP], 0.0, 1.0)
-	_skill = frame[NetVehicleState.InputField.SKILL] > 0.5
+	_attack = frame[NetVehicleState.InputField.ATTACK] > 0.5
 	return true
 
 
@@ -54,7 +54,7 @@ func clear() -> void:
 	_throttle = 0.0
 	_brake = 0.0
 	_grip = 0.0
-	_skill = false
+	_attack = false
 
 
 func display_name() -> String:
@@ -82,8 +82,8 @@ func get_grip() -> float:
 	return _grip
 
 
-func is_skill_pressed() -> bool:
-	return _skill
+func is_attack_pressed() -> bool:
+	return _attack
 
 
 # Menus are always driven by a local device.

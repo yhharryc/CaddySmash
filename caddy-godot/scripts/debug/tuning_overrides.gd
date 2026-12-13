@@ -29,7 +29,7 @@ const SYNCED_PATHS: Array[String] = [
 	"res://resources/tuning/presets/handling_balanced.tres",
 	"res://resources/tuning/presets/handling_weighty.tres",
 	"res://resources/tuning/presets/handling_heavy.tres",
-	"res://resources/tuning/skill_default.tres",
+	"res://resources/tuning/attack_default.tres",
 	"res://resources/tuning/impact_default.tres",
 	"res://resources/tuning/combat_default.tres",
 	"res://resources/tuning/momentum_default.tres",

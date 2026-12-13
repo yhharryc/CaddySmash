@@ -36,6 +36,27 @@ extends Resource
 ## UE HeavyKnockback.CarryVelocityRatio 0.20.
 @export var heavy_knockback_carry: float = 0.2
 
+@export_group("Knockback - Collisions")
+## Car-on-car bumps do not use the tier tables above for their shove: nearly
+## every real collision scores HEAVY (9.8 m/s of closing speed is two cars at
+## 5 m/s each), so the flat table shoved ~5 m whatever the speed. Instead the
+## shove ramps with closing speed, from the floor values at `floor_at` to the
+## max values at `full_at`. The tier tables still govern swats, clashes and
+## wall bounces, and the tier still picks the carry and the stagger.
+##
+## Closing speed at or below which a bump gets the minimum shove.
+@export var collision_knockback_floor_at: float = 3.0
+## Closing speed that earns the full shove. Two cars at top speed (22 m/s)
+## close at 44; one at top speed into a parked car closes at 22.
+@export var collision_knockback_full_at: float = 28.0
+@export var collision_knockback_min_speed: float = 3.0
+## Down from the heavy tier's 13.2 m/s that every bump used to get.
+@export var collision_knockback_max_speed: float = 10.0
+@export var collision_knockback_min_duration: float = 0.12
+## Down from the heavy tier's 0.4 s. Max shove is speed x duration, 2.8 m
+## against the 5.3 m every bump used to get.
+@export var collision_knockback_max_duration: float = 0.28
+
 @export_group("Knockback - Attacker momentum")
 ## How much the attacker's direction of travel bends the launch, which is
 ## otherwise straight away from the attacker's centre. 0 is exactly that, and

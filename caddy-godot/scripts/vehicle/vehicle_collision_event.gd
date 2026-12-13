@@ -24,19 +24,16 @@ var target_speed := 0.0
 var is_drifting := false
 ## UE Attr.Collision.TargetIsVehicle.
 var target_is_vehicle := false
-## UE Attr.Collision.IsSkillDashing.
-var is_skill_dashing := false
 
 
 func describe() -> String:
 	return (
-		"%s speed %.1f normal %.1f rel %.1f%s%s"
+		"%s speed %.1f normal %.1f rel %.1f%s"
 		% [
 			collider.name if collider is Node else "<none>",
 			total_speed,
 			normal_impact_speed,
 			relative_normal_speed,
 			" drift" if is_drifting else "",
-			" dash" if is_skill_dashing else "",
 		]
 	)

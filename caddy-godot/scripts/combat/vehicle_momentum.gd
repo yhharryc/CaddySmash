@@ -2,6 +2,10 @@ class_name VehicleMomentum
 extends Node
 ## Tracks which of the three momentum states a car is in.
 ##
+## Speed and slip only. The brake-dash used to force HIGH outright; the light
+## attack that replaced it grants no momentum at all, so being dangerous to
+## collide with is now purely a function of how you are driving.
+##
 ## This is the whole contest rule: when two cars hit, the higher tier wins. It
 ## has to be legible before contact, which is why the tier is deliberately sticky
 ## — hysteresis on the way down plus a minimum dwell time, so the outline the
@@ -10,7 +14,6 @@ extends Node
 signal tier_changed(new_tier: MomentumTier.Value, previous_tier: MomentumTier.Value)
 
 @export var vehicle: ArcadeVehicle
-@export var skill: BrakeDashSkill
 @export var tuning: MomentumTuning
 
 var tier: MomentumTier.Value = MomentumTier.Value.LOW
@@ -25,15 +28,6 @@ func _ready() -> void:
 		vehicle = get_parent() as ArcadeVehicle
 	if tuning == null:
 		tuning = MomentumTuning.new()
-	if skill == null and vehicle != null:
-		for child in vehicle.get_children():
-			if child is BrakeDashSkill:
-				skill = child
-				break
-
-
-func is_dashing() -> bool:
-	return skill != null and skill.state == BrakeDashSkill.State.DASHING
 
 
 ## Lateral slip in m/s. The honest "am I committed" signal, unlike is_drifting.
@@ -51,8 +45,8 @@ func _physics_process(delta: float) -> void:
 	var wanted := _wanted_tier()
 	if wanted == tier:
 		return
-	# Rising is allowed to be instant so a dash reads immediately; falling and
-	# any change at all still has to clear the dwell time.
+	# Any change has to clear the dwell time, so the outline the player is reading
+	# cannot strobe on a single-frame speed spike.
 	if _time_in_tier < tuning.min_tier_seconds:
 		return
 
@@ -62,13 +56,10 @@ func _physics_process(delta: float) -> void:
 	tier_changed.emit(tier, previous)
 
 
-## Base tier from speed, raised one step by a genuine slide, forced to the top by
-## an active dash. Dropping a tier needs the speed to fall a margin below the
-## threshold that raised it, so hovering on a boundary does not oscillate.
+## Base tier from speed, raised one step by a genuine slide. Dropping a tier needs
+## the speed to fall a margin below the threshold that raised it, so hovering on a
+## boundary does not oscillate.
 func _wanted_tier() -> MomentumTier.Value:
-	if tuning.dash_forces_high and is_dashing():
-		return MomentumTier.Value.HIGH
-
 	var speed := vehicle.get_planar_speed()
 	var high_gate := tuning.high_speed
 	var mid_gate := tuning.mid_speed
@@ -97,8 +88,6 @@ func _wanted_tier() -> MomentumTier.Value:
 
 ## How far through the current tier's speed band the car is, for visuals.
 func _compute_charge() -> float:
-	if is_dashing():
-		return 1.0
 	var speed := vehicle.get_planar_speed()
 	match tier:
 		MomentumTier.Value.HIGH:

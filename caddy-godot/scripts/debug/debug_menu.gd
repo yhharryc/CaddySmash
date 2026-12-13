@@ -31,7 +31,7 @@ var _reset_confirm: ConfirmationDialog
 
 var _panels: Array[TuningPanel] = []
 var _telemetry_vehicle: ArcadeVehicle
-var _telemetry_skill: BrakeDashSkill
+var _telemetry_attack: VehicleAttack
 var _telemetry_combat: VehicleCombat
 var _telemetry_momentum: VehicleMomentum
 var _last_contest := "none"
@@ -193,8 +193,8 @@ func _bind_targets() -> void:
 
 	_telemetry_vehicle = car
 	for child in car.get_children():
-		if child is BrakeDashSkill:
-			_telemetry_skill = child
+		if child is VehicleAttack:
+			_telemetry_attack = child
 		elif child is VehicleCombat:
 			_telemetry_combat = child
 
@@ -202,8 +202,8 @@ func _bind_targets() -> void:
 
 	# Same eight areas Unreal exposed, minus the ones with nothing to tune.
 	_add_tuning_tab(car.tuning, "Handling")
-	if _telemetry_skill != null:
-		_add_tuning_tab(_telemetry_skill.tuning, "Skill")
+	if _telemetry_attack != null:
+		_add_tuning_tab(_telemetry_attack.tuning, "Attack")
 	for child in car.get_children():
 		if child is VehicleFeel:
 			_add_tuning_tab(child.tuning, "Feel")
@@ -457,13 +457,20 @@ func _update_telemetry() -> void:
 	lines.append(_row("grip", "%.2f" % car.grip_input))
 	lines.append(_row("intent", "%.1f deg" % rad_to_deg(UeMath.heading_to_yaw(car.move_intent)) if car.has_move_intent else "none"))
 
-	if _telemetry_skill != null:
+	if _telemetry_attack != null:
+		var move := _telemetry_attack.current_move()
 		lines.append("")
-		lines.append("[b]Skill[/b]")
-		lines.append(_row("state", ["ready", "braking", "charging", "dashing"][_telemetry_skill.state]))
-		lines.append(_row("charge", "%.2f s  alpha %.2f" % [_telemetry_skill.current_charge_seconds, _telemetry_skill.current_charge_alpha]))
-		lines.append(_row("override speed", "%.2f" % _telemetry_skill.current_override_speed))
-		lines.append(_row("cooldown", "%.2f s" % _telemetry_skill.cooldown_remaining))
+		lines.append("[b]Attack[/b]")
+		lines.append(_row("state", ["ready", "startup", "active", "recovery"][_telemetry_attack.state]))
+		lines.append(_row("move", "%s  (%s)" % [
+			move.display_name,
+			"heavy" if _telemetry_attack.current_kind == VehicleAttack.Kind.HEAVY else "light",
+		]))
+		lines.append(_row("cone", "%.1f m  %.0f deg" % [move.reach, move.half_angle_deg]))
+		lines.append(_row("damage", "%.1f" % move.damage))
+		lines.append(_row("hits this swing", "%d" % _telemetry_attack.hits_this_swing))
+		lines.append(_row("hold", "%.2f" % _telemetry_attack.hold_alpha()))
+		lines.append(_row("cooldown", "%.2f s" % _telemetry_attack.cooldown_remaining))
 
 	if _telemetry_momentum != null:
 		lines.append("")

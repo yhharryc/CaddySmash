@@ -14,7 +14,7 @@ extends Node
 const _INPUT_PRIORITY := -10
 
 @export var vehicle: ArcadeVehicle
-@export var skill: BrakeDashSkill
+@export var attack: VehicleAttack
 ## Off for AI or dummy cars that share the vehicle scene.
 @export var enabled: bool = true
 ## Cleared by MatchManager, which resets the whole field instead. A per-car
@@ -57,9 +57,9 @@ func set_spawn_transform(transform: Transform3D) -> void:
 func respawn() -> void:
 	if vehicle == null:
 		return
-	if skill != null:
-		skill.abort_to_ready()
-		skill.cooldown_remaining = 0.0
+	if attack != null:
+		attack.abort_to_ready()
+		attack.cooldown_remaining = 0.0
 	vehicle.velocity = Vector3.ZERO
 	vehicle.reverse_steering_active = false
 	vehicle.set_external_velocity_control_enabled(false)
@@ -86,7 +86,7 @@ func sample_input() -> VehicleInput:
 		device.get_throttle(),
 		device.get_brake(),
 		device.get_grip() if enable_grip_input else 0.0,
-		device.is_skill_pressed()
+		device.is_attack_pressed()
 	)
 
 
@@ -101,8 +101,8 @@ func apply_input(input: VehicleInput) -> void:
 	vehicle.set_throttle_input(input.throttle)
 	vehicle.set_brake_reverse_input(input.brake)
 	vehicle.set_grip_input(input.grip)
-	if skill != null:
-		skill.set_skill_input_pressed(input.skill_pressed)
+	if attack != null:
+		attack.set_attack_input_pressed(input.attack_pressed)
 
 
 func _unhandled_input(event: InputEvent) -> void:

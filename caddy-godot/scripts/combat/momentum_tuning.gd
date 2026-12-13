@@ -2,8 +2,9 @@ class_name MomentumTuning
 extends Resource
 ## What raises and lowers a car's momentum state.
 ##
-## Speed sets the base tier; genuinely sliding raises it one; an active dash
-## forces the top. Note that "drifting" is NOT used: with grip unheld — the
+## Speed sets the base tier and genuinely sliding raises it one. Nothing forces
+## the top any more: the brake-dash used to, and the light attack that replaced it
+## deliberately grants no momentum, so HIGH has to be earned by driving. Note that "drifting" is NOT used: with grip unheld — the
 ## default and the shipping feel — ArcadeVehicle.is_drifting is always true, so
 ## it says nothing about commitment. Real lateral slip does.
 
@@ -17,9 +18,6 @@ extends Resource
 ## Lateral slip, in m/s, that raises the tier by one. Matches the band
 ## DriftTrail uses to decide a slide is worth drawing.
 @export var slip_for_bump: float = 5.0
-## An active brake-dash forces HIGH regardless of speed - it is the committed
-## offensive move, and winning contests is what it is for.
-@export var dash_forces_high: bool = true
 
 @export_group("Stability")
 ## How far below a threshold the car must fall before it drops a tier. Without

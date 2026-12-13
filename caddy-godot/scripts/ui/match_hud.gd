@@ -77,27 +77,28 @@ func _process(_delta: float) -> void:
 		return
 	for slot_index in _skill_labels:
 		var label: Label = _skill_labels[slot_index]
-		var skill: BrakeDashSkill = match_manager.skills.get(slot_index)
-		if skill == null or not match_manager.is_alive(slot_index):
+		var attack: VehicleAttack = match_manager.attacks.get(slot_index)
+		if attack == null or not match_manager.is_alive(slot_index):
 			label.text = ""
 			continue
 
-		match skill.state:
-			BrakeDashSkill.State.BRAKING:
-				label.text = "DASH  brake"
+		var move_name := "HEAVY" if attack.current_kind == VehicleAttack.Kind.HEAVY else "SWAT"
+		match attack.state:
+			VehicleAttack.State.STARTUP:
+				label.text = "%s  wind" % move_name
 				label.add_theme_color_override("font_color", Color(1.0, 0.85, 0.4))
-			BrakeDashSkill.State.CHARGING:
-				label.text = "DASH  %3d%%" % int(skill.current_charge_alpha * 100.0)
-				label.add_theme_color_override("font_color", Color(1.0, 0.72, 0.25))
-			BrakeDashSkill.State.DASHING:
-				label.text = "DASH!"
+			VehicleAttack.State.ACTIVE:
+				label.text = "%s!" % move_name
 				label.add_theme_color_override("font_color", Color(1.0, 0.4, 0.3))
+			VehicleAttack.State.RECOVERY:
+				label.text = "%s  rec" % move_name
+				label.add_theme_color_override("font_color", Color(1.0, 0.72, 0.25))
 			_:
-				if skill.cooldown_remaining > 0.0:
-					label.text = "dash %.1fs" % skill.cooldown_remaining
+				if attack.cooldown_remaining > 0.0:
+					label.text = "swat %.1fs" % attack.cooldown_remaining
 					label.add_theme_color_override("font_color", Color(0.5, 0.52, 0.58))
 				else:
-					label.text = "DASH ready"
+					label.text = "SWAT ready"
 					label.add_theme_color_override("font_color", Color(0.6, 0.9, 0.7))
 
 

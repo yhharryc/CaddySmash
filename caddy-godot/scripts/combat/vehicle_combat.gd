@@ -16,6 +16,11 @@ const _COMBAT_PRIORITY := -4
 
 signal health_changed(health: float, max_health: float)
 signal damage_taken(amount: float, impact: ImpactEvent)
+## Fired for every impact a living car actually received, damage or not.
+## Online this is what tells the host to replay the reactions on the owner's
+## machine: damage_taken cannot, now that a collision deals none and a swing
+## clash deals none by design.
+signal impact_applied(impact: ImpactEvent)
 signal destroyed
 signal knockback_started(direction: Vector3, speed: float, duration: float)
 signal knockback_ended(carry_speed: float)
@@ -28,8 +33,8 @@ signal stagger_ended
 
 @export var vehicle: ArcadeVehicle
 @export var tuning: CombatTuning
-## Aborted when knockback lands, so a dash and a shove cannot both drive velocity.
-@export var skill: BrakeDashSkill
+## Aborted when knockback lands: a car being shoved should not keep swinging.
+@export var attack: VehicleAttack
 
 var health := 0.0
 
@@ -117,6 +122,7 @@ func receive_impact(impact: ImpactEvent) -> void:
 		_start_knockback(impact)
 	if impact.apply_stagger:
 		_start_stagger(impact)
+	impact_applied.emit(impact)
 
 
 ## UE routed this through an IncomingDamage meta attribute and
@@ -186,15 +192,14 @@ func _start_knockback(impact: ImpactEvent) -> void:
 	if direction.is_zero_approx():
 		return
 
-	var speed := _knockback_speed_for(impact.tier)
+	var speed := _knockback_speed_for(impact)
 	speed *= 1.0 - clampf(tuning.knockback_resistance, 0.0, 0.95)
-	var duration := maxf(0.01, _knockback_duration_for(impact.tier))
+	var duration := maxf(0.01, _knockback_duration_for(impact))
 
-	# Unreal let a dash and a knockback both hold external velocity control, so
-	# whichever finished first handed it back mid-effect. Cancelling the skill
-	# keeps ownership single.
-	if skill != null and skill.is_active():
-		skill.abort_to_ready()
+	# The swing does not drive velocity, so this is not the ownership conflict the
+	# dash had -- it is a design call: getting shoved interrupts your attack.
+	if attack != null and attack.is_active():
+		attack.abort_to_ready()
 
 	_knockback_direction = direction
 	_knockback_hold_speed = speed
@@ -261,6 +266,9 @@ func _finish_knockback() -> void:
 ## Shoved away from the attacker, bent along the attacker's path by
 ## knockback_momentum_blend, falling back to straight backwards.
 func _resolve_knockback_direction(impact: ImpactEvent) -> Vector3:
+	var forced := Vector3(impact.knockback_direction.x, 0.0, impact.knockback_direction.z)
+	if not forced.is_zero_approx():
+		return forced.normalized()
 	if impact.attacker != null:
 		var away := vehicle.global_position - impact.attacker.global_position
 		away.y = 0.0
@@ -301,8 +309,22 @@ func _blend_attacker_momentum(away: Vector3, attacker: ArcadeVehicle) -> Vector3
 	return (away * (1.0 - weight) + path * weight).normalized()
 
 
-func _knockback_speed_for(tier: ImpactTier.Value) -> float:
-	match tier:
+## 0..1 along the collision ramp, from closing speed. See CombatTuning.
+func collision_strength(closing_speed: float) -> float:
+	var span := tuning.collision_knockback_full_at - tuning.collision_knockback_floor_at
+	if span <= 0.0001:
+		return 1.0 if closing_speed >= tuning.collision_knockback_full_at else 0.0
+	return clampf((closing_speed - tuning.collision_knockback_floor_at) / span, 0.0, 1.0)
+
+
+func _knockback_speed_for(impact: ImpactEvent) -> float:
+	if impact.from_collision:
+		return lerpf(
+			tuning.collision_knockback_min_speed,
+			tuning.collision_knockback_max_speed,
+			collision_strength(impact.effective_normal_speed)
+		)
+	match impact.tier:
 		ImpactTier.Value.HEAVY:
 			return tuning.heavy_knockback_speed
 		ImpactTier.Value.MEDIUM:
@@ -311,8 +333,14 @@ func _knockback_speed_for(tier: ImpactTier.Value) -> float:
 			return tuning.light_knockback_speed
 
 
-func _knockback_duration_for(tier: ImpactTier.Value) -> float:
-	match tier:
+func _knockback_duration_for(impact: ImpactEvent) -> float:
+	if impact.from_collision:
+		return lerpf(
+			tuning.collision_knockback_min_duration,
+			tuning.collision_knockback_max_duration,
+			collision_strength(impact.effective_normal_speed)
+		)
+	match impact.tier:
 		ImpactTier.Value.HEAVY:
 			return tuning.heavy_knockback_duration
 		ImpactTier.Value.MEDIUM:

@@ -7,7 +7,7 @@ extends Node
 ## can change where the car actually is.
 ##
 ## Two continuous layers (acceleration deform, lateral lean, engine idle) are
-## interpolated toward a target every frame. Two one-shot layers (impact, dash)
+## interpolated toward a target every frame. Two one-shot layers (impact, swing)
 ## run an eased envelope over a fixed duration and add on top. No effect is
 ## linear — see Easing for why.
 
@@ -15,7 +15,7 @@ extends Node
 ## Node holding the meshes. Never the collision body.
 @export var visual_root: Node3D
 @export var tuning: FeelTuning
-@export var skill: BrakeDashSkill
+@export var attack: VehicleAttack
 ## Drives the always-on outline colour, so a player can read who wins a contest
 ## before the crash rather than after it.
 @export var momentum: VehicleMomentum
@@ -35,14 +35,14 @@ var _impact_strength := 0.0
 ## Impact direction in the car's local space at the moment of the hit.
 var _impact_local_dir := Vector3.ZERO
 
-var _dash_elapsed := -1.0
-var _dash_strength := 0.0
+var _swing_elapsed := -1.0
+var _swing_strength := 0.0
 
 var _engine_phase := 0.0
 var _previous_forward_speed := 0.0
 ## Sampled once per frame from the change in forward speed.
 var _acceleration := 0.0
-## Advances faster the closer the charge gets to firing.
+## Advances faster the closer the heavy hold gets to firing.
 var _charge_phase := 0.0
 ## Inverted-hull copies of each mesh, shown only while an impact is playing.
 var _outlines: Array[MeshInstance3D] = []
@@ -61,8 +61,8 @@ func _ready() -> void:
 
 	if vehicle != null:
 		vehicle.blocking_collision.connect(_on_blocking_collision)
-	if skill != null:
-		skill.dash_started.connect(_on_dash_started)
+	if attack != null:
+		attack.state_changed.connect(_on_attack_state_changed)
 
 	_build_outlines()
 
@@ -131,12 +131,15 @@ func play_impact(normal_impact_speed: float, world_normal: Vector3) -> void:
 	_impact_local_dir = _impact_local_dir.normalized()
 
 
-func _on_dash_started(_direction: Vector3, charge_alpha: float, _peak_speed: float) -> void:
-	if not tuning.enable_dash_pulse:
+## Pops when the cone goes live rather than on wind-up, so the stretch reads as
+## the swat connecting. A heavy pops harder than a light.
+func _on_attack_state_changed(
+	new_state: VehicleAttack.State, _previous_state: VehicleAttack.State
+) -> void:
+	if not tuning.enable_swing_pulse or new_state != VehicleAttack.State.ACTIVE:
 		return
-	# A short-charge dash pops less than a full one.
-	_dash_strength = lerpf(0.55, 1.0, clampf(charge_alpha, 0.0, 1.0))
-	_dash_elapsed = 0.0
+	_swing_strength = 1.0 if attack.current_kind == VehicleAttack.Kind.HEAVY else 0.7
+	_swing_elapsed = 0.0
 
 
 func _process(delta: float) -> void:
@@ -177,7 +180,7 @@ func _process(delta: float) -> void:
 	scale_offset += _impact_scale(delta)
 	position_offset += _impact_position()
 	rotation_offset += _impact_rotation()
-	scale_offset += _dash_scale(delta)
+	scale_offset += _swing_scale(delta)
 
 	visual_root.scale = _base_scale + scale_offset
 	visual_root.position = _base_position + position_offset
@@ -245,23 +248,27 @@ func _engine_vibration(delta: float) -> Vector3:
 	return Vector3(-wobble, wobble, -wobble * 0.5) * variance
 
 
-## Anticipation while the dash charges. Three things build together, all keyed
-## off charge alpha through an ease so they load late rather than linearly:
+## Anticipation while the HEAVY is held. Three things build together, all keyed
+## off hold alpha through an ease so they load late rather than linearly:
 ## the body compresses, it shudders in time with the wiggle, and the wiggle
 ## itself speeds up — which is what reads as the car straining to be let go.
+##
+## The light swat has no charge phase, so this sits at zero until a heavy
+## exists to hold toward.
 func _charge_anticipation(delta: float) -> Vector3:
-	if skill == null or not tuning.enable_dash_pulse:
+	if attack == null or not tuning.enable_swing_pulse:
 		_charge_phase = 0.0
 		return Vector3.ZERO
-	if skill.state != BrakeDashSkill.State.CHARGING:
+	var hold := attack.hold_alpha()
+	if hold <= 0.0001:
 		_charge_phase = 0.0
 		return Vector3.ZERO
 
-	var alpha := Easing.in_out_cubic(clampf(skill.current_charge_alpha, 0.0, 1.0))
+	var alpha := Easing.in_out_cubic(hold)
 	var frequency := lerpf(tuning.charge_wiggle_base_hz, tuning.charge_wiggle_max_hz, alpha)
 	_charge_phase += delta * frequency * TAU
 
-	var squash := alpha * tuning.dash_charge_squash
+	var squash := alpha * tuning.hold_charge_squash
 	# Pumped in time with the wiggle so the compression visibly throbs.
 	squash += sin(_charge_phase * 2.0) * alpha * tuning.charge_shudder
 	return Vector3(squash * 0.5, squash * 0.35, -squash)
@@ -270,10 +277,13 @@ func _charge_anticipation(delta: float) -> Vector3:
 ## Tail swing: yaw the body, then shove it laterally against that yaw so the
 ## nose stays roughly planted and the back end does the swinging.
 func _charge_swing() -> Dictionary:
-	if skill == null or skill.state != BrakeDashSkill.State.CHARGING:
+	if attack == null:
+		return {"yaw": 0.0, "offset": Vector3.ZERO}
+	var hold := attack.hold_alpha()
+	if hold <= 0.0001:
 		return {"yaw": 0.0, "offset": Vector3.ZERO}
 
-	var alpha := Easing.in_out_cubic(clampf(skill.current_charge_alpha, 0.0, 1.0))
+	var alpha := Easing.in_out_cubic(hold)
 	var wave := sin(_charge_phase)
 	var yaw := deg_to_rad(wave * alpha * tuning.charge_wiggle_max_deg)
 	var offset := Vector3(-wave * alpha * tuning.charge_tail_swing, 0.0, 0.0)
@@ -388,22 +398,22 @@ func _impact_rotation() -> Vector3:
 	return Vector3(_impact_local_dir.z * amount, 0.0, -_impact_local_dir.x * amount)
 
 
-func _dash_scale(delta: float) -> Vector3:
-	if _dash_elapsed < 0.0:
+func _swing_scale(delta: float) -> Vector3:
+	if _swing_elapsed < 0.0:
 		return Vector3.ZERO
 
-	_dash_elapsed += delta
-	var duration := maxf(0.01, tuning.dash_pulse_duration)
-	var t := _dash_elapsed / duration
+	_swing_elapsed += delta
+	var duration := maxf(0.01, tuning.swing_pulse_duration)
+	var t := _swing_elapsed / duration
 	if t >= 1.0:
-		_dash_elapsed = -1.0
-		_dash_strength = 0.0
+		_swing_elapsed = -1.0
+		_swing_strength = 0.0
 		return Vector3.ZERO
 
 	var envelope := (
-		tuning.dash_pulse_curve.sample(t)
-		if tuning.dash_pulse_curve != null
-		else Easing.pulse_back(t, tuning.dash_attack)
+		tuning.swing_pulse_curve.sample(t)
+		if tuning.swing_pulse_curve != null
+		else Easing.pulse_back(t, tuning.swing_pulse_attack)
 	)
-	var stretch := envelope * _dash_strength * tuning.dash_pulse_stretch
+	var stretch := envelope * _swing_strength * tuning.swing_pulse_stretch
 	return Vector3(-stretch * 0.5, -stretch * 0.4, stretch)

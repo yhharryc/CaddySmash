@@ -22,8 +22,8 @@ const _NET_SYNC_SCRIPT := "res://scripts/networking/net_match_sync.gd"
 var vehicles: Dictionary = {}
 ## Slot index -> VehicleCombat.
 var combats: Dictionary = {}
-## Slot index -> BrakeDashSkill.
-var skills: Dictionary = {}
+## Slot index -> VehicleAttack.
+var attacks: Dictionary = {}
 var slots: Array[PlayerSlot] = []
 var eliminated: Array[int] = []
 var finished := false
@@ -63,8 +63,8 @@ func _spawn_all() -> void:
 			driver.handles_reset = false
 
 		for child in vehicle.get_children():
-			if child is BrakeDashSkill:
-				skills[slot.index] = child
+			if child is VehicleAttack:
+				attacks[slot.index] = child
 				break
 
 		var combat := VehicleCombat.find_for(vehicle)

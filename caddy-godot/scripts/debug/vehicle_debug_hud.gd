@@ -4,11 +4,12 @@ extends CanvasLayer
 
 @export var vehicle: ArcadeVehicle
 @export var camera_rig: VehicleCameraRig
-@export var skill: BrakeDashSkill
+@export var attack: VehicleAttack
 @export var combat: VehicleCombat
 @export var target_combat: VehicleCombat
 
-const _SKILL_NAMES := ["READY", "BRAKING", "CHARGING", "DASHING"]
+const _ATTACK_STATE_NAMES := ["READY", "STARTUP", "ACTIVE", "RECOVERY"]
+const _ATTACK_KIND_NAMES := ["LIGHT", "HEAVY"]
 
 @onready var _label: Label = $Panel/Label
 
@@ -42,7 +43,7 @@ func _process(_delta: float) -> void:
 		return
 
 	var lines := PackedStringArray()
-	lines.append("[F1] toggle   [R] reset")
+	lines.append("[F1] toggle   [F4] hitboxes   [R] reset")
 	lines.append("")
 	lines.append("speed      %6.2f m/s  (%5.1f km/h)" % [
 		vehicle.get_planar_speed(), vehicle.get_planar_speed() * 3.6
@@ -67,17 +68,20 @@ func _process(_delta: float) -> void:
 	lines.append("reverse steer  %s" % ("ON" if vehicle.reverse_steering_active else "off"))
 	lines.append("locked/ext     %s / %s" % [vehicle.control_locked, vehicle.external_velocity_control])
 
-	if skill != null:
+	if attack != null:
 		lines.append("")
-		lines.append("skill      %-9s  t %4.2f" % [_SKILL_NAMES[skill.state], skill.state_elapsed])
-		lines.append("charge     %5.2f s -> alpha %4.2f" % [
-			skill.current_charge_seconds, skill.current_charge_alpha
+		lines.append("attack     %-8s  %-7s  t %4.2f" % [
+			_ATTACK_STATE_NAMES[attack.state],
+			_ATTACK_KIND_NAMES[attack.current_kind],
+			attack.state_elapsed,
 		])
-		lines.append("dash       %5.2f m/s  cd %4.2f s" % [
-			skill.current_override_speed, skill.cooldown_remaining
+		var move := attack.current_move()
+		lines.append("cone       %4.1f m  %4.1f deg  dmg %5.1f" % [
+			move.reach, move.half_angle_deg, move.damage
 		])
-		if skill.using_target_aim and skill.current_target != null:
-			lines.append("target     %s" % skill.current_target.name)
+		lines.append("hits %d    hold %4.2f    cd %4.2f s" % [
+			attack.hits_this_swing, attack.hold_alpha(), attack.cooldown_remaining
+		])
 
 	if combat != null:
 		lines.append("")

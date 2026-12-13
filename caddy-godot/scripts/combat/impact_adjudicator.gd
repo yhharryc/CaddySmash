@@ -7,6 +7,11 @@ extends Node
 ## blocking_collision, turns the raw numbers into a tier and a damage figure, then
 ## hands the result to the target's VehicleCombat. Same attacker -> target flow
 ## Unreal had, without the tag-and-attribute plumbing in between.
+##
+## What a collision no longer does is take health: damage is off (see
+## ImpactTuning.enable_collision_damage) and the swat is the only source of it.
+## The scoring still runs, because the tier it produces is what picks the
+## knockback and stagger tables and what the momentum contest is settled on.
 
 ## Fired on the attacker when a hit scores at or above the light threshold.
 signal impact_dealt(impact: ImpactEvent)
@@ -78,22 +83,29 @@ func adjudicate(collision: VehicleCollisionEvent) -> ImpactEvent:
 	var score := maxf(0.0, tuning.impact_score_scale) * effective_normal_speed
 	if collision.is_drifting:
 		score *= maxf(0.0, tuning.drifting_impact_multiplier)
-	if collision.is_skill_dashing:
-		score *= maxf(0.0, tuning.skill_dash_impact_multiplier)
 
 	var tier := _resolve_tier(score)
 	if tier == ImpactTier.Value.NONE and tuning.stop_if_below_light_threshold:
 		impact_rejected.emit("below light threshold")
 		return null
 
-	var damage := maxf(
-		0.0, tuning.damage_bias + effective_normal_speed * tuning.damage_by_normal_impact_speed
-	)
-	damage *= _tier_damage_multiplier(tier)
-
-	if tuning.require_positive_final_damage and damage <= maxf(0.0, tuning.min_final_damage):
-		impact_rejected.emit("no final damage")
-		return null
+	# Crashing into someone shoves them; it does not wear them down. The
+	# positive-damage gate goes with the damage -- with none to deal it would
+	# reject every hit -- so a collision now qualifies on its score alone.
+	var damage := 0.0
+	if tuning.enable_collision_damage:
+		damage = maxf(
+			0.0,
+			tuning.damage_bias
+			+ effective_normal_speed * tuning.damage_by_normal_impact_speed
+		)
+		damage *= _tier_damage_multiplier(tier)
+		if (
+			tuning.require_positive_final_damage
+			and damage <= maxf(0.0, tuning.min_final_damage)
+		):
+			impact_rejected.emit("no final damage")
+			return null
 
 	var impact := ImpactEvent.new()
 	impact.attacker = vehicle
@@ -105,7 +117,7 @@ func adjudicate(collision: VehicleCollisionEvent) -> ImpactEvent:
 	impact.normal = collision.normal
 	impact.position = collision.position
 	impact.was_drifting = collision.is_drifting
-	impact.was_skill_dashing = collision.is_skill_dashing
+	impact.from_collision = true
 	impact.is_clash = _resolve_clash(collision, impact.target, effective_normal_speed)
 	impact.apply_knockback = tuning.emit_knockback
 	impact.apply_stagger = _should_stagger(tier)

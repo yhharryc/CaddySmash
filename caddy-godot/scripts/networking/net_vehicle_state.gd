@@ -20,7 +20,7 @@ enum InputField {
 	THROTTLE,
 	BRAKE,
 	GRIP,
-	SKILL,
+	ATTACK,
 }
 
 ## Floats per car in a snapshot.
@@ -34,16 +34,15 @@ enum Field {
 	VEL_X,
 	VEL_Z,
 	HEALTH,
-	SKILL_STATE,
-	SKILL_CHARGE,
-	SKILL_COOLDOWN,
+	ATTACK_STATE,
+	ATTACK_KIND,
+	ATTACK_COOLDOWN,
 	TIER,
 	FLAGS,
 }
 
 const FLAG_EXTERNAL_VELOCITY := 1
 const FLAG_CONTROL_LOCKED := 2
-const FLAG_SKILL_DASHING := 4
 
 
 ## One tick of held input, already dead-zoned by the device.
@@ -58,7 +57,7 @@ static func encode_input(device: InputDevice) -> PackedFloat32Array:
 	frame[InputField.THROTTLE] = device.get_throttle()
 	frame[InputField.BRAKE] = device.get_brake()
 	frame[InputField.GRIP] = device.get_grip()
-	frame[InputField.SKILL] = 1.0 if device.is_skill_pressed() else 0.0
+	frame[InputField.ATTACK] = 1.0 if device.is_attack_pressed() else 0.0
 	return frame
 
 
@@ -69,7 +68,7 @@ static func write_vehicle(
 	slot_index: int,
 	vehicle: ArcadeVehicle,
 	combat: VehicleCombat,
-	skill: BrakeDashSkill,
+	attack: VehicleAttack,
 	momentum: VehicleMomentum
 ) -> void:
 	var flags := 0
@@ -77,8 +76,6 @@ static func write_vehicle(
 		flags |= FLAG_EXTERNAL_VELOCITY
 	if vehicle.control_locked:
 		flags |= FLAG_CONTROL_LOCKED
-	if vehicle.skill_dashing:
-		flags |= FLAG_SKILL_DASHING
 
 	out.append(float(slot_index))
 	out.append(vehicle.global_position.x)
@@ -87,9 +84,9 @@ static func write_vehicle(
 	out.append(vehicle.velocity.x)
 	out.append(vehicle.velocity.z)
 	out.append(combat.health if combat != null else 0.0)
-	out.append(float(skill.state) if skill != null else 0.0)
-	out.append(skill.current_charge_alpha if skill != null else 0.0)
-	out.append(skill.cooldown_remaining if skill != null else 0.0)
+	out.append(float(attack.state) if attack != null else 0.0)
+	out.append(float(attack.current_kind) if attack != null else 0.0)
+	out.append(attack.cooldown_remaining if attack != null else 0.0)
 	out.append(float(momentum.tier) if momentum != null else 0.0)
 	out.append(float(flags))
 

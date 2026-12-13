@@ -3,8 +3,8 @@
 [ext_resource type="Script" path="res://scripts/vehicle/arcade_vehicle.gd" id="1_vehicle"]
 [ext_resource type="Resource" path="res://resources/tuning/tuning_default.tres" id="2_tuning"]
 [ext_resource type="Script" path="res://scripts/vehicle/player_vehicle_driver.gd" id="3_driver"]
-[ext_resource type="Script" path="res://scripts/vehicle/brake_dash_skill.gd" id="4_skill"]
-[ext_resource type="Resource" path="res://resources/tuning/skill_default.tres" id="5_skill_tuning"]
+[ext_resource type="Script" path="res://scripts/combat/vehicle_attack.gd" id="4_attack"]
+[ext_resource type="Resource" path="res://resources/tuning/attack_default.tres" id="5_attack_tuning"]
 [ext_resource type="Script" path="res://scripts/combat/impact_adjudicator.gd" id="6_adjudicator"]
 [ext_resource type="Resource" path="res://resources/tuning/impact_default.tres" id="7_impact_tuning"]
 [ext_resource type="Script" path="res://scripts/combat/vehicle_combat.gd" id="8_combat"]
@@ -53,34 +53,33 @@ transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.25, -1.15)
 mesh = SubResource("BoxMesh_nose")
 surface_material_override/0 = SubResource("StandardMaterial3D_nose")
 
-[node name="Skill" type="Node" parent="." node_paths=PackedStringArray("vehicle")]
-script = ExtResource("4_skill")
+[node name="Attack" type="Node" parent="." node_paths=PackedStringArray("vehicle")]
+script = ExtResource("4_attack")
 vehicle = NodePath("..")
-tuning = ExtResource("5_skill_tuning")
+tuning = ExtResource("5_attack_tuning")
 
-[node name="Momentum" type="Node" parent="." node_paths=PackedStringArray("vehicle", "skill")]
+[node name="Momentum" type="Node" parent="." node_paths=PackedStringArray("vehicle")]
 script = ExtResource("16_momentum")
 vehicle = NodePath("..")
-skill = NodePath("../Skill")
 tuning = ExtResource("17_momentum_tuning")
 
-[node name="Combat" type="Node" parent="." node_paths=PackedStringArray("vehicle", "skill")]
+[node name="Combat" type="Node" parent="." node_paths=PackedStringArray("vehicle", "attack")]
 script = ExtResource("8_combat")
 vehicle = NodePath("..")
 tuning = ExtResource("9_combat_tuning")
-skill = NodePath("../Skill")
+attack = NodePath("../Attack")
 
 [node name="Adjudicator" type="Node" parent="." node_paths=PackedStringArray("vehicle")]
 script = ExtResource("6_adjudicator")
 vehicle = NodePath("..")
 tuning = ExtResource("7_impact_tuning")
 
-[node name="Feel" type="Node" parent="." node_paths=PackedStringArray("vehicle", "visual_root", "skill", "momentum")]
+[node name="Feel" type="Node" parent="." node_paths=PackedStringArray("vehicle", "visual_root", "attack", "momentum")]
 script = ExtResource("10_feel")
 vehicle = NodePath("..")
 visual_root = NodePath("../Visual")
 tuning = ExtResource("11_feel_tuning")
-skill = NodePath("../Skill")
+attack = NodePath("../Attack")
 momentum = NodePath("../Momentum")
 
 [node name="ImpactFx" type="Node" parent="." node_paths=PackedStringArray("vehicle", "adjudicator", "feel")]
@@ -96,7 +95,7 @@ vehicle = NodePath("..")
 momentum = NodePath("../Momentum")
 tuning = ExtResource("15_trail_tuning")
 
-[node name="Driver" type="Node" parent="." node_paths=PackedStringArray("vehicle", "skill")]
+[node name="Driver" type="Node" parent="." node_paths=PackedStringArray("vehicle", "attack")]
 script = ExtResource("3_driver")
 vehicle = NodePath("..")
-skill = NodePath("../Skill")
+attack = NodePath("../Attack")

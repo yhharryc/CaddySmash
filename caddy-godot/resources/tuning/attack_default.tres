@@ -1,0 +1,32 @@
+[gd_resource type="Resource" script_class="AttackTuning" load_steps=4 format=3]
+
+[ext_resource type="Script" path="res://scripts/combat/attack_tuning.gd" id="1_attack"]
+[ext_resource type="Script" path="res://scripts/combat/attack_move.gd" id="2_move"]
+
+[sub_resource type="Resource" id="Resource_light"]
+script = ExtResource("2_move")
+display_name = "Light"
+reach = 3.8
+inner_reach = 1.15
+half_angle_deg = 60.0
+max_targets = 0
+startup_seconds = 0.06
+active_seconds = 0.09
+recovery_seconds = 0.14
+cooldown_seconds = 0.32
+damage = 50.0
+reaction_tier = 1
+apply_knockback = true
+apply_stagger = false
+wall_bounce = true
+wall_bounce_tier = 1
+
+[resource]
+script = ExtResource("1_attack")
+enable_attack = true
+light = SubResource("Resource_light")
+hurtbox_padding = 0.0
+enable_swing_clash = true
+clash_reaction_tier = 2
+hold_seconds_for_heavy = 0.22
+input_buffer_seconds = 0.12

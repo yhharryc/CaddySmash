@@ -46,8 +46,6 @@ var external_velocity_control := false
 ## Stagger and similar effects zero all input through this.
 var control_locked := false
 
-## Set by the skill layer so collision events can be tagged as dash impacts.
-var skill_dashing := false
 
 var last_collision: VehicleCollisionEvent = null
 var last_collision_time := -1.0
@@ -99,7 +97,6 @@ func capture_state() -> Dictionary:
 		"reverse_arm": _reverse_arm_timer,
 		"external": external_velocity_control,
 		"locked": control_locked,
-		"dashing": skill_dashing,
 	}
 
 
@@ -117,7 +114,6 @@ func apply_state(state: Dictionary) -> void:
 	_reverse_arm_timer = state.get("reverse_arm", _reverse_arm_timer)
 	external_velocity_control = state.get("external", external_velocity_control)
 	control_locked = state.get("locked", control_locked)
-	skill_dashing = state.get("dashing", skill_dashing)
 
 
 # ---------------------------------------------------------------------------
@@ -512,7 +508,6 @@ func _record_collision(
 	# shipping feel — is_drifting is always true, so it would mark every single
 	# hit as a drift hit and the drift bonus would be a constant, not a bonus.
 	event.is_drifting = absf(get_lateral_speed()) >= tuning.slip_for_drift_bonus
-	event.is_skill_dashing = skill_dashing
 	event.target_is_vehicle = event.collider is ArcadeVehicle
 
 	var target_velocity := _resolve_collider_velocity(event.collider)

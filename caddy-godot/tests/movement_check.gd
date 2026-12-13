@@ -104,9 +104,8 @@ func _reset() -> void:
 	# it: without this, every later knockback would be launched at an angle.
 	_vehicle.stick_intent = Vector3.ZERO
 	# A check that leaves an effect mid-flight (a knockback interrupted by death,
-	# an aborted dash) would otherwise hand the next check a car that cannot drive.
+	# an aborted swing) would otherwise hand the next check a car that cannot drive.
 	_vehicle.set_external_velocity_control_enabled(false)
-	_vehicle.skill_dashing = false
 	# Must be cleared, or checks that wait for the next collision see the previous
 	# one still latched and skip their approach entirely.
 	_vehicle.last_collision = null
@@ -124,7 +123,12 @@ func _run() -> void:
 		"_check_reverse_steering_latch",
 		"_check_control_lock",
 		"_check_wall_glide",
-		"_check_brake_dash",
+		"_check_attack",
+		"_check_swing_clash",
+		"_check_swing_arc",
+		"_check_wall_bounce",
+		"_check_collision_knockback",
+		"_check_hitbox_debug",
 		"_check_impact_adjudication",
 		"_check_combat_reactions",
 		"_check_directional_influence",
@@ -168,7 +172,7 @@ func _log_progress(message: String) -> void:
 ## Builds the raw collision payload the movement layer would hand to the
 ## adjudicator, so scoring can be checked without staging a real crash.
 func _make_collision(
-	normal_speed: float, target_is_vehicle := true, drifting := false, dashing := false
+	normal_speed: float, target_is_vehicle := true, drifting := false
 ) -> VehicleCollisionEvent:
 	var collision := VehicleCollisionEvent.new()
 	collision.collider = _target
@@ -178,8 +182,587 @@ func _make_collision(
 	collision.relative_normal_speed = normal_speed
 	collision.target_is_vehicle = target_is_vehicle
 	collision.is_drifting = drifting
-	collision.is_skill_dashing = dashing
 	return collision
+
+
+# ---------------------------------------------------------------------------
+# Swing against swing
+# ---------------------------------------------------------------------------
+
+## Installs a combat node, clearing any a previous check queue_freed but left in
+## the tree. Same single-frame hazard as _make_attack: a queue_freed node still
+## answers VehicleCombat.find_for, which the clash resolution calls to find the
+## swinging car's own combat.
+func _install_combat(car: ArcadeVehicle) -> VehicleCombat:
+	for child in car.get_children():
+		if child is VehicleCombat:
+			car.remove_child(child)
+			child.free()
+	var combat := VehicleCombat.new()
+	combat.vehicle = car
+	combat.tuning = load("res://resources/tuning/combat_default.tres")
+	car.add_child(combat)
+	combat._ready()
+	return combat
+
+
+## Back to full health, swings cleared, cooldowns spent, the attacker parked at
+## the origin facing -Z. The caller places the target.
+func _reset_clash_pair(
+	own_combat: VehicleCombat,
+	target_combat: VehicleCombat,
+	attack: VehicleAttack,
+	target_attack: VehicleAttack
+) -> void:
+	own_combat.revive()
+	target_combat.revive()
+	attack.abort_to_ready()
+	target_attack.abort_to_ready()
+	attack.cooldown_remaining = 0.0
+	target_attack.cooldown_remaining = 0.0
+	_vehicle.global_position = ATTACK_ORIGIN
+	_vehicle.rotation.y = 0.0
+	_vehicle.velocity = Vector3.ZERO
+	_target.velocity = Vector3.ZERO
+
+
+## Presses both buttons on the same tick and steps the two swings in lockstep,
+## the way two players mashing at each other would.
+func _step_clash(a: VehicleAttack, b: VehicleAttack, ticks: int) -> void:
+	for i in ticks:
+		a.set_attack_input_pressed(i == 0)
+		b.set_attack_input_pressed(i == 0)
+		a._physics_process(TICK)
+		b._physics_process(TICK)
+
+
+## Two committed swings that have each other in their cones trade position, not
+## health. The asymmetric case matters as much as the clash itself: pressing the
+## button while facing the wrong way must not protect anyone.
+##
+## Velocities are read straight after the clash rather than after a combat tick,
+## because _start_knockback sets them at once and a tick would also apply DI.
+func _check_swing_clash() -> void:
+	_reset()
+	var attack := _make_attack()
+	var own_combat := _install_combat(_vehicle)
+	own_combat.attack = attack
+
+	var target_combat := _stage_target(2.5, 0.0)
+	var target_attack := VehicleAttack.new()
+	target_attack.vehicle = _target
+	target_attack.tuning = load("res://resources/tuning/attack_default.tres")
+	_target.add_child(target_attack)
+	target_combat.attack = target_attack
+
+	# Nose to nose: the attacker looks down -Z, the target turns to face it. Both
+	# sticks are cleared so the knockback is not bent by a leftover DI input.
+	_target.rotation.y = PI
+	_vehicle.stick_intent = Vector3.ZERO
+	_target.stick_intent = Vector3.ZERO
+
+	var clashes := [0]
+	attack.swing_clashed.connect(
+		func(_other: ArcadeVehicle, _at: Vector3) -> void: clashes[0] += 1
+	)
+	var target_clashes := [0]
+	target_attack.swing_clashed.connect(
+		func(_other: ArcadeVehicle, _at: Vector3) -> void: target_clashes[0] += 1
+	)
+
+	_step_clash(attack, target_attack, 8)
+
+	_expect(clashes[0] == 1, "two swings into each other clash once (%d)" % clashes[0])
+	_expect(
+		target_clashes[0] == 1,
+		"the clash is announced on both cars (%d)" % target_clashes[0]
+	)
+	_record(
+		"health lost by the swinger in a clash",
+		own_combat.tuning.max_health - own_combat.health, "hp", 0.0, 0.001
+	)
+	_record(
+		"health lost by the other car in a clash",
+		target_combat.tuning.max_health - target_combat.health, "hp", 0.0, 0.001
+	)
+	_expect(
+		own_combat.is_knocked_back() and target_combat.is_knocked_back(),
+		"a clash shoves both cars"
+	)
+	_expect(
+		not own_combat.is_staggered() and not target_combat.is_staggered(),
+		"a clash does not spin either car out"
+	)
+
+	# Apart along the line between them: the attacker stands at +Z of the target,
+	# so it goes further +Z and the target further -Z.
+	# Straight apart, with no sideways drift: a nose-to-nose overlap is symmetric,
+	# so its centre sits on the line between the cars.
+	_expect(
+		_vehicle.velocity.z > 0.0 and _target.velocity.z < 0.0
+		and absf(_vehicle.velocity.x) < 0.001 and absf(_target.velocity.x) < 0.001,
+		"a clash pushes the two cars straight apart (%v vs %v)"
+		% [_vehicle.velocity, _target.velocity]
+	)
+	_record("clash push symmetry", _vehicle.velocity.z, "m/s", -_target.velocity.z, 0.001)
+	_record(
+		"clash push speed", _vehicle.get_planar_speed(), "m/s",
+		own_combat.tuning.medium_knockback_speed, 0.001
+	)
+
+	# Both swings end and both pay the cooldown, or two players leaning on the
+	# button would clash again on the very next frame.
+	_expect(
+		(
+			attack.state == VehicleAttack.State.READY
+			and target_attack.state == VehicleAttack.State.READY
+		),
+		"a clash ends both swings"
+	)
+	_expect(
+		attack.cooldown_remaining > 0.0 and target_attack.cooldown_remaining > 0.0,
+		"a clash charges both cooldowns (%.3f / %.3f)"
+		% [attack.cooldown_remaining, target_attack.cooldown_remaining]
+	)
+
+	# Swinging the other way is no defence. At 3.2 m the target's area starts at
+	# its own bumper, 4.35 m from the attacker, beyond the attacker's 3.8 reach,
+	# so the areas never meet -- while the target's tail, 2.05 m out, is hit.
+	own_combat.revive()
+	target_combat.revive()
+	attack.abort_to_ready()
+	target_attack.abort_to_ready()
+	attack.cooldown_remaining = 0.0
+	target_attack.cooldown_remaining = 0.0
+	_target.global_position = ATTACK_ORIGIN + Vector3(0.0, 0.0, -3.2)
+	_target.rotation.y = 0.0
+	var before := target_combat.health
+	_step_clash(attack, target_attack, 8)
+	_record(
+		"damage to a car swinging away from the hit",
+		before - target_combat.health, "hp", attack.tuning.light.damage, 0.001
+	)
+	_expect(clashes[0] == 1, "a swing facing away does not clash (%d)" % clashes[0])
+
+	# The areas meeting is the whole rule. 6.5 m apart nose to nose, neither body
+	# is in the other's reach (6.5 - 1.15 > 3.8), but the two 3.8 m areas overlap
+	# in the middle -- the case that used to do nothing at all.
+	var points: Array[Vector3] = []
+	attack.swing_clashed.connect(
+		func(_other: ArcadeVehicle, at: Vector3) -> void: points.append(at)
+	)
+	_reset_clash_pair(own_combat, target_combat, attack, target_attack)
+	_target.global_position = ATTACK_ORIGIN + Vector3(0.0, 0.0, -6.5)
+	_target.rotation.y = PI
+	_step_clash(attack, target_attack, 8)
+	_expect(clashes[0] == 2, "two swats meeting in the middle draw (%d)" % clashes[0])
+	_expect(
+		is_equal_approx(own_combat.health, own_combat.tuning.max_health)
+		and is_equal_approx(target_combat.health, target_combat.tuning.max_health),
+		"a draw at range hurts nobody"
+	)
+	_record(
+		"draw contact, midway between two cars 6.5 m apart",
+		points[0].z - ATTACK_ORIGIN.z if not points.is_empty() else 0.0, "m", -3.25, 0.001
+	)
+
+	# A glancing draw bounces each car away from where the areas met, not along
+	# the line between the cars. The target sits ahead and to the right, facing
+	# across the attacker's path.
+	_reset_clash_pair(own_combat, target_combat, attack, target_attack)
+	_target.global_position = ATTACK_ORIGIN + Vector3(4.0, 0.0, -4.0)
+	_target.rotation.y = PI * 0.5
+	points.clear()
+	_step_clash(attack, target_attack, 8)
+	_expect(clashes[0] == 3, "a glancing overlap draws too (%d)" % clashes[0])
+	if not points.is_empty():
+		var contact := points[0]
+		var own_away := _vehicle.global_position - contact
+		var target_away := _target.global_position - contact
+		own_away.y = 0.0
+		target_away.y = 0.0
+		var own_push := Vector3(_vehicle.velocity.x, 0.0, _vehicle.velocity.z).normalized()
+		var target_push := Vector3(_target.velocity.x, 0.0, _target.velocity.z).normalized()
+		_expect(
+			own_push.dot(own_away.normalized()) > 0.999
+			and target_push.dot(target_away.normalized()) > 0.999,
+			"each car bounces away from the contact point (%.3f, %.3f)"
+			% [own_push.dot(own_away.normalized()), target_push.dot(target_away.normalized())]
+		)
+		var straight_apart := (_vehicle.global_position - _target.global_position)
+		straight_apart.y = 0.0
+		_expect(
+			own_push.dot(straight_apart.normalized()) < 0.995,
+			"which is not simply straight away from the other car (%.1f deg off)"
+			% rad_to_deg(own_push.angle_to(straight_apart))
+		)
+
+	own_combat.revive()
+	target_combat.revive()
+	target_combat.attack = null
+	target_attack.free()
+	own_combat.free()
+	attack.free()
+	_reset()
+
+
+## Every SwingArc currently parented to the scene, oldest first.
+func _swing_arcs() -> Array[SwingArc]:
+	var found: Array[SwingArc] = []
+	for child in get_tree().current_scene.get_children():
+		if child is SwingArc and not child.is_queued_for_deletion():
+			found.append(child)
+	return found
+
+
+## The slash has to BE the hitbox: same reach, same cone, aimed along the facing
+## captured at swing start, following the car's position but not its rotation.
+## The shape is checked through edge_points rather than read back from the mesh,
+## which the headless renderer does not hand back.
+func _check_swing_arc() -> void:
+	_reset()
+	var attack := _make_attack()
+	var fx := ImpactFx.new()
+	fx.vehicle = _vehicle
+	fx.attack = attack
+	fx.tuning = load("res://resources/tuning/impact_fx_default.tres").duplicate()
+	_vehicle.add_child(fx)
+	var move: AttackMove = attack.tuning.light
+
+	var before := _swing_arcs().size()
+	attack.cooldown_remaining = 0.0
+	_step_attack_once(attack, true)
+	var arcs := _swing_arcs()
+	_expect(
+		arcs.size() == before + 1,
+		"a swing draws exactly one slash, on the press (%d new)" % (arcs.size() - before)
+	)
+	if arcs.size() <= before:
+		fx.free()
+		attack.free()
+		return
+	var arc: SwingArc = arcs[arcs.size() - 1]
+
+	_record("slash reach", arc.reach, "m", move.reach, 0.001)
+	_record("slash half-angle", rad_to_deg(arc.half_angle_rad), "deg", move.half_angle_deg, 0.001)
+	_record(
+		"slash sweep spans wind-up and live cone",
+		arc.sweep_seconds, "s", move.startup_seconds + move.active_seconds, 0.001
+	)
+	_expect(
+		arc.direction.is_equal_approx(attack.swing_direction),
+		"the slash is aimed along the captured swing direction"
+	)
+
+	# Every drawn point inside the cone, the outer rim on the reach exactly.
+	var cos_limit := cos(arc.half_angle_rad) - 0.0001
+	var inside := true
+	var rim := 0.0
+	for i in 41:
+		for point in arc.edge_points(float(i) / 40.0):
+			var planar := Vector3(point.x, 0.0, point.z)
+			rim = maxf(rim, planar.length())
+			if arc.direction.dot(planar.normalized()) < cos_limit:
+				inside = false
+	_expect(inside, "every point of the slash lies inside the attack cone")
+	_record("slash outer rim", rim, "m", move.reach, 0.001)
+	var tip := arc.edge_points(0.0)
+	var middle := arc.edge_points(0.5)
+	_expect(
+		tip[0].is_equal_approx(tip[1]) and middle[0].length() < middle[1].length() - 0.5,
+		"the crescent comes to a point at its ends and is thick in the middle"
+	)
+	_record(
+		"slash blade depth at its middle",
+		middle[1].length() - middle[0].length(), "m", fx.tuning.swing_arc_thickness, 0.001
+	)
+	# Half the 2.3 m body is 1.15; the blade must sit clear of it.
+	_expect(
+		middle[0].length() > 1.15,
+		"the slash clears the body (%.2f m from centre)" % middle[0].length()
+	)
+
+	# The leading edge eases out: most of the span is covered early.
+	arc._process(arc.sweep_seconds * 0.5)
+	_expect(
+		arc.sweep_progress() > 0.75,
+		"the slash covers most of its span by half time (%.2f)" % arc.sweep_progress()
+	)
+
+	# Position follows the car; rotation never does, exactly like the hitbox.
+	var aimed := arc.direction
+	_vehicle.global_position += Vector3(2.0, 0.0, -1.0)
+	_vehicle.rotation.y = 1.2
+	arc._process(TICK)
+	_record(
+		"slash stays on the car",
+		(arc.global_position - _vehicle.global_position).length(), "m", 0.0, 0.001
+	)
+	_expect(
+		arc.direction.is_equal_approx(aimed) and arc.global_basis.is_equal_approx(Basis.IDENTITY),
+		"turning the car does not drag the slash around"
+	)
+
+	# Consecutive swings alternate sides, so mashing reads as a flurry.
+	attack.abort_to_ready()
+	attack.cooldown_remaining = 0.0
+	_step_attack_once(attack, false)
+	_step_attack_once(attack, true)
+	arcs = _swing_arcs()
+	var second: SwingArc = arcs[arcs.size() - 1]
+	_expect(
+		second != arc and is_equal_approx(second.sweep_sign, -arc.sweep_sign),
+		"the next slash sweeps the other way"
+	)
+
+	# Gone once it has faded.
+	arc._process(arc.sweep_seconds + arc.linger_seconds)
+	_expect(arc.is_queued_for_deletion(), "the slash frees itself once it fades")
+
+	for leftover in _swing_arcs():
+		leftover.free()
+	arc.free()
+	fx.free()
+	attack.free()
+	_reset()
+
+
+# ---------------------------------------------------------------------------
+# Wall bounce, collision knockback, hitbox overlay
+# ---------------------------------------------------------------------------
+
+## ClankGlints currently in the scene, for telling a draw's VFX from a hit's.
+func _clank_glints() -> int:
+	var count := 0
+	for child in get_tree().current_scene.get_children():
+		if String(child.name).begins_with("ClankGlint") and not child.is_queued_for_deletion():
+			count += 1
+	return count
+
+
+## Steps the attack alone, so the car stays where the check put it.
+func _swing_in_place(attack: VehicleAttack, ticks: int) -> void:
+	for i in ticks:
+		attack.set_attack_input_pressed(i == 0)
+		attack._physics_process(TICK)
+
+
+## A swing whose cone reaches the test wall bounces the car straight back off it,
+## once, without hurting it. Out of reach, nothing happens.
+func _check_wall_bounce() -> void:
+	_reset()
+	var attack := _make_attack()
+	var combat := _install_combat(_vehicle)
+	combat.attack = attack
+	var move: AttackMove = attack.tuning.light
+
+	# The wall's face is at WALL_Z + 0.5; park 2.5 m short of it, nose on.
+	_vehicle.global_position = Vector3(0.0, 0.35, WALL_Z + 0.5 + 2.5)
+	_vehicle.rotation.y = 0.0
+	_vehicle.stick_intent = Vector3.ZERO
+
+	var bounces := [0]
+	var normals: Array[Vector3] = []
+	attack.swing_hit_wall.connect(
+		func(_at: Vector3, normal: Vector3) -> void:
+			bounces[0] += 1
+			normals.append(normal)
+	)
+	attack.cooldown_remaining = 0.0
+	_swing_in_place(attack, 12)
+
+	_expect(bounces[0] == 1, "a swing into a wall bounces once (%d)" % bounces[0])
+	_expect(
+		normals.size() == 1 and normals[0].z > 0.99,
+		"the wall's normal points back out at the car (%s)" % str(normals)
+	)
+	_expect(combat.is_knocked_back(), "the swinger is knocked back off the wall")
+	_expect(
+		_vehicle.velocity.z > 0.0 and absf(_vehicle.velocity.x) < 0.001,
+		"the bounce sends the car straight away from the wall (%v)" % _vehicle.velocity
+	)
+	_record(
+		"wall bounce speed", _vehicle.get_planar_speed(), "m/s",
+		combat.tuning.light_knockback_speed, 0.001
+	)
+	_record(
+		"health lost bouncing off a wall",
+		combat.tuning.max_health - combat.health, "hp", 0.0, 0.001
+	)
+	_expect(
+		attack.state == VehicleAttack.State.READY and attack.cooldown_remaining > 0.0,
+		"a wall ends the swing and charges the cooldown (%.3f)" % attack.cooldown_remaining
+	)
+
+	# Just out of reach: the rays fall short and the swing runs its course.
+	combat.revive()
+	attack.abort_to_ready()
+	attack.cooldown_remaining = 0.0
+	_vehicle.global_position = Vector3(0.0, 0.35, WALL_Z + 0.5 + move.reach + 0.4)
+	_vehicle.velocity = Vector3.ZERO
+	_swing_in_place(attack, 40)
+	_expect(bounces[0] == 1, "a wall beyond reach is not bounced off (%d)" % bounces[0])
+	_expect(not combat.is_knocked_back(), "and the car is not shoved")
+
+	combat.revive()
+	combat.attack = null
+	combat.free()
+	attack.free()
+	_reset()
+
+
+## A bump's shove ramps with closing speed instead of every real collision
+## getting the heavy table's ~5.3 m. Read off knockback_started, which carries
+## the speed and duration the shove was launched with.
+func _check_collision_knockback() -> void:
+	_reset()
+	var combat := _install_combat(_vehicle)
+	var tuning := combat.tuning
+	var launches: Array[Vector2] = []
+	combat.knockback_started.connect(
+		func(_direction: Vector3, speed: float, duration: float) -> void:
+			launches.append(Vector2(speed, duration))
+	)
+
+	var closing_speeds := [4.0, 8.0, 15.0, 25.0, 40.0]
+	var shoves: Array[float] = []
+	for closing in closing_speeds:
+		combat.revive()
+		_vehicle.global_position = Vector3(0.0, 0.35, 0.0)
+		_vehicle.velocity = Vector3.ZERO
+		_target.global_position = Vector3(0.0, 0.35, -6.0)
+		var impact := ImpactEvent.new()
+		impact.attacker = _target
+		impact.target = _vehicle
+		# HEAVY on purpose: that is what nearly every real bump scores, and the
+		# shove must not read it.
+		impact.tier = ImpactTier.Value.HEAVY
+		impact.from_collision = true
+		impact.effective_normal_speed = closing
+		impact.normal = Vector3.BACK
+		impact.apply_knockback = true
+		launches.clear()
+		combat.receive_impact(impact)
+		var launch: Vector2 = launches[0] if not launches.is_empty() else Vector2.ZERO
+		shoves.append(launch.x * launch.y)
+		var t := combat.collision_strength(closing)
+		_record(
+			"collision shove at %.0f m/s closing" % closing,
+			launch.x * launch.y,
+			"m",
+			lerpf(tuning.collision_knockback_min_speed, tuning.collision_knockback_max_speed, t)
+			* lerpf(tuning.collision_knockback_min_duration, tuning.collision_knockback_max_duration, t),
+			0.001
+		)
+
+	var rising := true
+	for i in range(1, shoves.size() - 1):
+		rising = rising and shoves[i] > shoves[i - 1]
+	_expect(rising, "a harder bump shoves further (%s)" % str(shoves))
+	var cap := tuning.collision_knockback_max_speed * tuning.collision_knockback_max_duration
+	_expect(
+		is_equal_approx(shoves[shoves.size() - 1], cap),
+		"past full_at the shove is capped (%.2f m)" % shoves[shoves.size() - 1]
+	)
+	var old_heavy := tuning.heavy_knockback_speed * tuning.heavy_knockback_duration
+	_expect(
+		cap < old_heavy * 0.6,
+		"the hardest bump shoves well under the old flat heavy (%.2f vs %.2f m)" % [cap, old_heavy]
+	)
+
+	# A swat or a clash is not a collision, and still reads its tier table.
+	combat.revive()
+	launches.clear()
+	var swat := ImpactEvent.new()
+	swat.attacker = _target
+	swat.target = _vehicle
+	swat.tier = ImpactTier.Value.MEDIUM
+	swat.apply_knockback = true
+	combat.receive_impact(swat)
+	_record(
+		"non-collision knockback still reads the tier table",
+		launches[0].x if not launches.is_empty() else 0.0,
+		"m/s", tuning.medium_knockback_speed, 0.001
+	)
+
+	combat.revive()
+	combat.free()
+	_reset()
+
+
+## F4 draws the same cone the hit scan uses, and marks a hurtbox sitting in a
+## live cone.
+func _check_hitbox_debug() -> void:
+	var attack := _make_attack()
+	_stage_target(2.5, 0.0)
+	var target_attack := VehicleAttack.new()
+	target_attack.vehicle = _target
+	target_attack.tuning = load("res://resources/tuning/attack_default.tres")
+	_target.add_child(target_attack)
+	var move: AttackMove = attack.tuning.light
+
+	var lines := HitboxDebug.segments_for(_vehicle)
+	var rim := 0.0
+	var widest := 0.0
+	var origin := _vehicle.global_position
+	for line in lines:
+		if line[2] != HitboxDebug.ready_color:
+			continue
+		for point in [line[0], line[1]]:
+			var planar: Vector3 = point - origin
+			planar.y = 0.0
+			if planar.length() < 0.01:
+				continue
+			rim = maxf(rim, planar.length())
+			widest = maxf(widest, rad_to_deg(Vector3.FORWARD.angle_to(planar)))
+	_record("overlay cone reach", rim, "m", move.reach, 0.001)
+	_record("overlay cone half-angle", widest, "deg", move.half_angle_deg, 0.01)
+
+	_expect(
+		HitboxDebug.hurtbox_color_for(_target) == HitboxDebug.hurtbox_color,
+		"a hurtbox outside any live cone is drawn plain"
+	)
+	attack.swing_direction = Vector3.FORWARD
+	attack._set_state(VehicleAttack.State.ACTIVE)
+	_expect(
+		HitboxDebug.hurtbox_color_for(_target) == HitboxDebug.live_color,
+		"a hurtbox inside a live cone turns red"
+	)
+	attack.abort_to_ready()
+
+	# Two committed swings whose areas meet: the overlap is outlined in white,
+	# centred between two cars 6.5 m apart nose to nose.
+	_target.global_position = ATTACK_ORIGIN + Vector3(0.0, 0.0, -6.5)
+	_target.rotation.y = PI
+	_expect(HitboxDebug.draw_segments().is_empty(), "no draw outline while neither swings")
+	attack._begin_swing(VehicleAttack.Kind.LIGHT)
+	target_attack._begin_swing(VehicleAttack.Kind.LIGHT)
+	var overlap := HitboxDebug.draw_segments()
+	var overlap_ok := not overlap.is_empty()
+	for line in overlap:
+		for point in [line[0], line[1]]:
+			var along: float = point.z - ATTACK_ORIGIN.z
+			overlap_ok = overlap_ok and along < -2.65 and along > -3.85 and line[2] == HitboxDebug.draw_color
+	_expect(
+		overlap_ok,
+		"two committed areas that meet are outlined in white, between the cars (%d lines)"
+		% overlap.size()
+	)
+	attack.abort_to_ready()
+	target_attack.abort_to_ready()
+
+	var was_shown: bool = HitboxDebug.shown
+	var press := InputEventAction.new()
+	press.action = "caddy_debug_hitboxes"
+	press.pressed = true
+	HitboxDebug._unhandled_input(press)
+	_expect(HitboxDebug.shown != was_shown, "F4 toggles the hitbox overlay")
+	HitboxDebug._unhandled_input(press)
+	_expect(HitboxDebug.shown == was_shown, "and toggles it back")
+
+	target_attack.free()
+	attack.free()
+	_reset()
 
 
 func _check_impact_adjudication() -> void:
@@ -209,26 +792,37 @@ func _check_impact_adjudication() -> void:
 		"12.0 m/s scores heavy"
 	)
 
-	# Damage: (bias + speed * 1.2) * tier multiplier.
+	# Collisions take no health. The score and the tier still come out, because
+	# that is what picks the knockback table and settles the momentum contest.
 	if heavy != null:
-		_record("heavy impact damage at 12 m/s", heavy.damage, "hp", 12.0 * 1.2 * 1.55, 0.001)
+		_record("heavy collision damage at 12 m/s", heavy.damage, "hp", 0.0, 0.001)
 	if light != null:
-		_record("light impact damage at 3 m/s", light.damage, "hp", 3.0 * 1.2 * 0.65, 0.001)
+		_record("light collision damage at 3 m/s", light.damage, "hp", 0.0, 0.001)
+	_expect(
+		light != null and light.apply_knockback,
+		"a collision that deals no damage still shoves"
+	)
+
+	# Dormant, not deleted: the switch brings the ported UE formula back exactly.
+	var live_damage := ImpactTuning.new()
+	live_damage.enable_collision_damage = true
+	adjudicator.tuning = live_damage
+	adjudicator._cooldown_remaining = 0.0
+	var paid := adjudicator.adjudicate(_make_collision(12.0))
+	_record(
+		"heavy damage with collision damage switched back on",
+		paid.damage if paid != null else 0.0, "hp", 12.0 * 1.2 * 1.55, 0.001
+	)
+	adjudicator.tuning = load("res://resources/tuning/impact_default.tres")
+	adjudicator._cooldown_remaining = 0.0
 
 	# Multipliers stack onto the score, which can promote a tier.
-	var drift_hit := adjudicator.adjudicate(_make_collision(6.0, true, true, false))
+	var drift_hit := adjudicator.adjudicate(_make_collision(6.0, true, true))
 	if drift_hit != null:
 		_record("drift impact score at 6 m/s", drift_hit.impact_score, "", 6.0 * 1.1, 0.001)
 		_expect(
 			drift_hit.tier == ImpactTier.Value.MEDIUM,
 			"the drift multiplier promotes a 6.0 m/s hit from light to medium"
-		)
-	var dash_hit := adjudicator.adjudicate(_make_collision(6.5, true, false, true))
-	if dash_hit != null:
-		_record("dash impact score at 6.5 m/s", dash_hit.impact_score, "", 6.5 * 1.6, 0.001)
-		_expect(
-			dash_hit.tier == ImpactTier.Value.HEAVY,
-			"the dash multiplier promotes a 6.5 m/s hit to heavy"
 		)
 
 	# Gates.
@@ -348,20 +942,19 @@ func _check_combat_reactions() -> void:
 	_expect(ticks >= knockback_ticks, "stagger lasts at least as long as the knockback")
 	_expect(not _vehicle.control_locked, "input unlocks when the stagger ends")
 
-	# Knockback must cancel an active dash rather than fight it for control.
-	var skill := _make_skill()
-	combat.skill = skill
+	# Getting shoved interrupts a swing. Unlike the dash this is not an ownership
+	# conflict -- the swing never drives velocity -- it is a design call: you do
+	# not get to finish your attack while being knocked about.
+	var attack := _make_attack()
+	combat.attack = attack
 	_reset()
-	_drive(3.0, 1.0, 0.0, Vector3.FORWARD)
-	_step_skill(skill, 0.4, true, Vector3.FORWARD)
-	_expect(skill.is_active(), "skill is active before the interrupting hit")
+	_step_attack_once(attack, true)
+	_expect(attack.is_active(), "attack is active before the interrupting hit")
 	combat.receive_impact(impact)
-	_expect(
-		not skill.is_active(), "knockback cancels an in-progress dash"
-	)
+	_expect(not attack.is_active(), "knockback interrupts an in-progress swing")
 	_expect(
 		_vehicle.external_velocity_control,
-		"knockback still owns velocity control after cancelling the skill"
+		"knockback owns velocity control after interrupting the swing"
 	)
 
 	# Damage floors at zero and fires destroyed exactly once.
@@ -375,7 +968,7 @@ func _check_combat_reactions() -> void:
 		"destroyed fires once and a dead car takes no more damage (%d)" % destroyed_count[0]
 	)
 
-	skill.queue_free()
+	attack.queue_free()
 	combat.queue_free()
 
 
@@ -631,133 +1224,336 @@ func _glide_direction_for_intent(intent: Vector3) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Brake-dash skill
+# Light attack
 # ---------------------------------------------------------------------------
 
-func _make_skill() -> BrakeDashSkill:
-	var skill := BrakeDashSkill.new()
-	skill.vehicle = _vehicle
-	skill.tuning = load("res://resources/tuning/skill_default.tres")
-	_vehicle.add_child(skill)
-	return skill
+## The attack checks run in their own corner of the world: the cone walks the
+## whole `vehicles` group, so a car another check parked near the origin would
+## otherwise wander into the swing.
+const ATTACK_ORIGIN := Vector3(7000.0, 0.35, 0.0)
 
 
-## Steps skill then vehicle, matching the physics priority ordering in-game.
-## Throttle defaults to 0 so post-dash measurements are not contaminated by the
-## car accelerating again the moment velocity control is handed back.
-func _step_skill(
-	skill: BrakeDashSkill, seconds: float, held: bool, intent := Vector3.ZERO, throttle := 0.0
+func _make_attack() -> VehicleAttack:
+	# Earlier checks queue_free theirs, which does not take effect until the frame
+	# ends -- and the whole suite runs inside one frame. A stale node is still a
+	# child and still answers VehicleAttack.find_for, which the clash check calls,
+	# so it has to go now rather than later.
+	for child in _vehicle.get_children():
+		if child is VehicleAttack:
+			_vehicle.remove_child(child)
+			child.free()
+	var attack := VehicleAttack.new()
+	attack.vehicle = _vehicle
+	attack.tuning = load("res://resources/tuning/attack_default.tres")
+	_vehicle.add_child(attack)
+	return attack
+
+
+## Steps attack then vehicle, matching the physics priority ordering in-game.
+func _step_attack(
+	attack: VehicleAttack, seconds: float, held: bool, throttle := 0.0
 ) -> void:
 	for i in int(round(seconds / TICK)):
-		_step_skill_once(skill, held, intent, throttle)
+		_step_attack_once(attack, held, throttle)
 
 
-func _step_skill_once(
-	skill: BrakeDashSkill, held: bool, intent := Vector3.ZERO, throttle := 0.0
-) -> void:
-	skill.set_skill_input_pressed(held)
-	_vehicle.set_move_intent(intent)
+func _step_attack_once(attack: VehicleAttack, held: bool, throttle := 0.0) -> void:
+	attack.set_attack_input_pressed(held)
 	_vehicle.set_throttle_input(throttle)
 	_vehicle.set_brake_reverse_input(0.0)
-	skill._physics_process(TICK)
+	attack._physics_process(TICK)
 	_vehicle._physics_process(TICK)
 
 
-## Steps until the skill leaves the given state, so values can be read exactly at
-## the transition rather than several ticks later.
-func _step_skill_until_leaves(
-	skill: BrakeDashSkill, from_state: BrakeDashSkill.State, held: bool, intent := Vector3.ZERO
-) -> void:
+## Faces the attacker down -Z and puts a live target `distance` away at `angle`
+## degrees off the nose. Returns the target's combat node.
+func _stage_target(distance: float, angle_deg: float) -> VehicleCombat:
+	_vehicle.global_position = ATTACK_ORIGIN
+	_vehicle.rotation.y = 0.0
+	_vehicle.velocity = Vector3.ZERO
+
+	var offset := Vector3(0.0, 0.0, -distance).rotated(Vector3.UP, deg_to_rad(angle_deg))
+	_target.global_position = ATTACK_ORIGIN + offset
+	# The hurtbox is the car's box, so its yaw changes what is in reach. Reset to
+	# nose-on so every check starts from the same body.
+	_target.rotation.y = 0.0
+	_target.velocity = Vector3.ZERO
+	_target.set_external_velocity_control_enabled(false)
+	_target.set_control_lock_enabled(false)
+
+	var combat := VehicleCombat.find_for(_target)
+	if combat == null:
+		combat = VehicleCombat.new()
+		combat.vehicle = _target
+		combat.tuning = load("res://resources/tuning/combat_default.tres")
+		_target.add_child(combat)
+		combat._ready()
+	combat.revive()
+	return combat
+
+
+## Runs one full swing and reports how much health the target lost.
+func _swing_damage(
+	attack: VehicleAttack, distance: float, angle_deg: float, target_yaw := 0.0
+) -> float:
+	var combat := _stage_target(distance, angle_deg)
+	_target.rotation.y = target_yaw
+	var before := combat.health
+	attack.cooldown_remaining = 0.0
+	attack.abort_to_ready()
+	_step_attack_once(attack, true)
+	_step_attack(attack, 0.6, false)
+	return before - combat.health
+
+
+func _check_attack() -> void:
+	var attack := _make_attack()
+	var move: AttackMove = attack.tuning.light
+	_expect(move != null, "the attack tuning resource ships a light move")
+
+	# A target dead ahead and inside the cone takes exactly the move's damage.
+	var dead_ahead := _swing_damage(attack, 2.5, 0.0)
+	_record("light swat damage, dead ahead", dead_ahead, "hp", move.damage, 0.001)
+
+	# The target is hit through its real box. Nose-on, its near edge is 1.15 m
+	# (half its 2.3 m length) in front of its centre, so a car whose centre sits
+	# past the rim is still hit while that edge is inside it.
+	var radius := 1.15
+	_record("damage just inside reach", _swing_damage(attack, move.reach - 0.2, 0.0), "hp", move.damage, 0.001)
+	_record(
+		"damage with the centre past the rim but the body inside",
+		_swing_damage(attack, move.reach + radius - 0.15, 0.0), "hp", move.damage, 0.001
+	)
+	_record(
+		"damage with the whole body beyond reach",
+		_swing_damage(attack, move.reach + radius + 0.3, 0.0), "hp", 0.0, 0.001
+	)
+
+	# Angle. Inside the half-angle lands, outside it misses -- this is what makes
+	# it a cone in front rather than a radius around the car.
+	_record(
+		"damage inside the cone edge",
+		_swing_damage(attack, 2.5, move.half_angle_deg - 8.0),
+		"hp", move.damage, 0.001
+	)
+	# At 2.5 m and 70 degrees off the nose the centre is outside the 60 degree
+	# cone, but the box's near corner sits at 39 degrees: a hit. At 100 degrees
+	# the nearest corner is at 68 degrees: a miss.
+	_record(
+		"damage with the centre outside the cone but a corner inside",
+		_swing_damage(attack, 2.5, 70.0), "hp", move.damage, 0.001
+	)
+	_record(
+		"damage with the whole body outside the cone edge",
+		_swing_damage(attack, 2.5, 100.0), "hp", 0.0, 0.001
+	)
+
+	# A box, not a circle: the same car at the same distance is in reach nose-on
+	# (near edge 1.15 m closer than its centre) and out of reach side-on (0.7).
+	var box_distance := move.reach + 0.9
+	_record(
+		"damage to a car nose-on at %.1f m" % box_distance,
+		_swing_damage(attack, box_distance, 0.0), "hp", move.damage, 0.001
+	)
+	_record(
+		"damage to the same car side-on at %.1f m" % box_distance,
+		_swing_damage(attack, box_distance, 0.0, PI * 0.5), "hp", 0.0, 0.001
+	)
+	_record("damage directly behind", _swing_damage(attack, 2.5, 180.0), "hp", 0.0, 0.001)
+
+	# Once per swing, not once per active frame. Without the already-hit set the
+	# cone would tick damage every frame it stayed live and delete a car instantly.
+	var combat := _stage_target(2.5, 0.0)
+	attack.cooldown_remaining = 0.0
+	attack.abort_to_ready()
+	var before := combat.health
+	_step_attack_once(attack, true)
+	_step_attack(attack, 0.6, false)
+	_expect(
+		attack.hits_this_swing == 1,
+		"one swing registers exactly one hit on one car (%d)" % attack.hits_this_swing
+	)
+	_record("health lost to a single swing", before - combat.health, "hp", move.damage, 0.001)
+
+	# Phase order and the startup gate: nothing may land during the wind-up.
+	combat = _stage_target(2.5, 0.0)
+	attack.cooldown_remaining = 0.0
+	attack.abort_to_ready()
+	_step_attack_once(attack, true)
+	_expect(
+		attack.state == VehicleAttack.State.STARTUP,
+		"the press enters startup (%d)" % attack.state
+	)
+	_expect(
+		is_equal_approx(combat.health, combat.tuning.max_health),
+		"no damage during startup -- the cone is not live yet"
+	)
+	_step_attack(attack, move.startup_seconds, false)
+	_expect(
+		attack.state == VehicleAttack.State.ACTIVE or attack.hits_this_swing == 1,
+		"startup hands off to the live cone"
+	)
 	var guard := 0
-	while skill.state == from_state and guard < 600:
-		_step_skill_once(skill, held, intent)
+	while attack.state != VehicleAttack.State.READY and guard < 300:
+		_step_attack_once(attack, false)
 		guard += 1
-
-
-func _check_brake_dash() -> void:
-	var skill := _make_skill()
-
-	# Full-charge dash: brake 0.34s, charge 1.0s, then auto-fire at max.
-	_reset()
-	_drive(3.0, 1.0, 0.0, Vector3.FORWARD)
-	var entry_speed := _vehicle.get_planar_speed()
-
-	_step_skill(skill, 0.05, true, Vector3.FORWARD)
-	_expect(skill.state == BrakeDashSkill.State.BRAKING, "hold enters the brake phase")
-	_expect(
-		_vehicle.external_velocity_control,
-		"skill takes velocity control while active"
-	)
-	_expect(
-		_vehicle.get_planar_speed() < entry_speed,
-		"brake phase sheds speed (%.2f -> %.2f)" % [entry_speed, _vehicle.get_planar_speed()]
+	_expect(attack.state == VehicleAttack.State.READY, "the swing completes back to ready")
+	_record(
+		"cooldown the moment the swing ends", attack.cooldown_remaining, "s",
+		move.cooldown_seconds, 0.02
 	)
 
-	_step_skill(skill, 0.35, true, Vector3.FORWARD)
-	_expect(skill.state == BrakeDashSkill.State.CHARGING, "brake phase hands off to charging")
+	# Total swing length, counted from the press itself. Each phase ends on the
+	# first tick at or past its duration, so the total runs up to one tick long
+	# per phase -- the bound is asserted rather than an exact figure, so this
+	# does not break if the physics rate changes.
+	_stage_target(2.5, 0.0)
+	attack.cooldown_remaining = 0.0
+	attack.abort_to_ready()
+	var ticks := 0
+	_step_attack_once(attack, true)
+	ticks += 1
+	while attack.state != VehicleAttack.State.READY and ticks < 300:
+		_step_attack_once(attack, false)
+		ticks += 1
+	var swing_seconds := float(ticks) * TICK
+	var nominal := move.startup_seconds + move.active_seconds + move.recovery_seconds
 	_expect(
-		_vehicle.velocity.is_zero_approx(),
-		"charging pins the car at a standstill (%.3f m/s)" % _vehicle.get_planar_speed()
+		swing_seconds >= nominal and swing_seconds <= nominal + 3.0 * TICK,
+		"a swing runs startup+active+recovery (%.3f s, nominal %.3f)"
+		% [swing_seconds, nominal]
 	)
 
-	# Charging must be able to pivot on the spot, which normal steering cannot.
-	_step_skill(skill, 0.2, true, Vector3.RIGHT)
-	_expect(
-		absf(_vehicle.rotation.y) > 0.1,
-		"charging rotates the car at zero velocity (yaw %.3f)" % _vehicle.rotation.y
-	)
-
-	_step_skill(skill, 0.85, true, Vector3.RIGHT)
-	_expect(skill.state == BrakeDashSkill.State.DASHING, "max charge auto-fires the dash")
-	_record("full-charge dash peak speed", skill.active_dash_peak_speed, "m/s", 42.0, 0.01)
-	_record("full-charge dash duration", skill.active_dash_duration, "s", 0.42, 0.01)
-	_expect(
-		_vehicle.skill_dashing, "vehicle is tagged as dashing for collision events"
-	)
-
-	# Boxed: GDScript lambdas capture locals by value, so a plain float would
-	# never see the signal's write.
-	var carry_box := [0.0]
-	skill.dash_finished.connect(func(speed: float) -> void: carry_box[0] = speed)
-	_step_skill_until_leaves(skill, BrakeDashSkill.State.DASHING, false, Vector3.RIGHT)
-	var carry_speed: float = carry_box[0]
-	_expect(skill.state == BrakeDashSkill.State.READY, "dash completes back to ready")
+	# The swing must not take the car over: a quick swat is not a mobility move,
+	# which is the whole difference from the dash it replaced.
 	_expect(
 		not _vehicle.external_velocity_control,
-		"velocity control is handed back after the dash"
+		"swinging never takes velocity control"
 	)
-	_record("post-dash carry speed", carry_speed, "m/s", 42.0 * 0.3, 0.01)
-	# The vehicle's own velocity update runs the same tick control is handed back,
-	# so one tick of coast deceleration and drag lands before anything can read it.
-	var settled := carry_speed * (1.0 - _vehicle.tuning.linear_drag * TICK)
-	settled -= _vehicle.tuning.coast_deceleration * TICK * (1.0 - _vehicle.tuning.linear_drag * TICK)
-	_record("carry speed after one coast tick", _vehicle.get_planar_speed(), "m/s", settled, 0.01)
-	_record("cooldown after dash", skill.cooldown_remaining, "s", 2.0, 0.01)
 
-	# Cooldown must actually gate a retrigger.
-	_step_skill(skill, 0.1, true, Vector3.FORWARD)
+	# Cooldown gates a retrigger.
+	_stage_target(2.5, 0.0)
+	attack.cooldown_remaining = move.cooldown_seconds
+	_step_attack_once(attack, true)
 	_expect(
-		skill.state == BrakeDashSkill.State.READY,
-		"cooldown blocks retrigger (%.2f s left)" % skill.cooldown_remaining
+		attack.state == VehicleAttack.State.READY,
+		"cooldown blocks a retrigger (%.2f s left)" % attack.cooldown_remaining
 	)
 
-	# Minimum charge: release immediately after braking ends.
-	skill.cooldown_remaining = 0.0
-	_reset()
-	_drive(3.0, 1.0, 0.0, Vector3.FORWARD)
-	_step_skill(skill, 0.4, true, Vector3.FORWARD)
-	_expect(skill.state == BrakeDashSkill.State.CHARGING, "second activation reaches charging")
-	_step_skill(skill, TICK, false, Vector3.FORWARD)
-	_expect(skill.state == BrakeDashSkill.State.DASHING, "release fires the dash")
-	_record("min-charge dash peak speed", skill.active_dash_peak_speed, "m/s", 26.0, 0.05)
-	_record("min-charge dash duration", skill.active_dash_duration, "s", 0.22, 0.05)
-
-	skill.abort_to_ready()
+	# ...but the press is buffered, so it fires as soon as the cooldown clears
+	# rather than being silently dropped.
+	attack.cooldown_remaining = 0.05
+	_step_attack_once(attack, true)
+	_step_attack(attack, 0.1, false)
 	_expect(
-		not _vehicle.external_velocity_control,
-		"abort releases velocity control"
+		attack.state != VehicleAttack.State.READY or attack.hits_this_swing > 0,
+		"a press during cooldown is buffered and fires when it clears"
 	)
-	skill.queue_free()
+	_step_attack(attack, 0.6, false)
+
+	# Knockback comes from the target's own tuned table, not from a second set of
+	# numbers living in the attack.
+	combat = _stage_target(2.5, 0.0)
+	attack.cooldown_remaining = 0.0
+	attack.abort_to_ready()
+	_step_attack_once(attack, true)
+	_step_attack(attack, move.startup_seconds + TICK, false)
+	_expect(
+		combat.is_knocked_back(),
+		"a landed swat starts the target's knockback"
+	)
+	_step_attack(attack, 0.6, false)
+
+	# Reaction tier: light by default, so it must NOT stagger -- impact_default has
+	# stagger_on_light off and the swat agrees with it.
+	_expect(
+		not move.apply_stagger,
+		"the light move does not stagger, matching stagger_on_light"
+	)
+
+	# A dead car cannot be hit again.
+	combat = _stage_target(2.5, 0.0)
+	combat.health = 0.0
+	attack.cooldown_remaining = 0.0
+	attack.abort_to_ready()
+	_step_attack_once(attack, true)
+	_step_attack(attack, 0.6, false)
+	_expect(attack.hits_this_swing == 0, "an eliminated car is not struck again")
+	combat.revive()
+
+	# Heavy: a hold past the threshold fires the heavy on release, through the very
+	# same state machine. Proves the framework is general rather than light-shaped.
+	var heavy := AttackMove.new()
+	heavy.display_name = "Heavy probe"
+	heavy.reach = 5.0
+	heavy.half_angle_deg = 35.0
+	heavy.damage = 150.0
+	heavy.startup_seconds = 0.18
+	heavy.cooldown_seconds = 0.5
+	attack.tuning = attack.tuning.duplicate()
+	attack.tuning.heavy = heavy
+
+	combat = _stage_target(5.6, 0.0)
+	attack.cooldown_remaining = 0.0
+	attack.abort_to_ready()
+	_expect(
+		is_zero_approx(attack.hold_alpha()),
+		"hold alpha is zero before the button goes down"
+	)
+	# Held past the threshold, then released. The light fires first (it is on
+	# press), so the target is revived before the heavy is measured.
+	# Held down throughout: the light fires on press and runs its course, and
+	# because nothing re-presses, no second light fires while the button stays
+	# down. The target sits at 5.6 m -- its nose 4.45 m out, beyond the light's
+	# 3.8 reach and inside the heavy's 5.0 -- so only the heavy can score, which
+	# is what isolates it.
+	_step_attack(attack, 0.9, true)
+	_expect(
+		attack.hold_alpha() >= 0.999,
+		"holding past the threshold fills hold alpha (%.2f)" % attack.hold_alpha()
+	)
+	_expect(
+		attack.state == VehicleAttack.State.READY,
+		"the light has run its course while the button is still held (%d)" % attack.state
+	)
+	var heavy_before := combat.health
+	_record(
+		"light damage at 5.6 m (beyond its reach)",
+		combat.tuning.max_health - heavy_before, "hp", 0.0, 0.001
+	)
+	_step_attack_once(attack, false)
+	_step_attack(attack, 0.9, false)
+	_expect(
+		attack.current_kind == VehicleAttack.Kind.HEAVY,
+		"releasing a long hold runs the heavy move"
+	)
+	_record(
+		"heavy damage at 5.6 m (beyond the light's reach)",
+		heavy_before - combat.health, "hp", heavy.damage, 0.001
+	)
+
+	# Rewind: the swing is simulation state, so a prediction rewind has to restore
+	# it. Without this a resimulated client diverges the moment it swings.
+	attack.tuning.heavy = null
+	_stage_target(2.5, 0.0)
+	attack.cooldown_remaining = 0.0
+	attack.abort_to_ready()
+	_step_attack_once(attack, true)
+	var snapshot := attack.capture_state()
+	var expected_state := attack.state
+	var expected_elapsed := attack.state_elapsed
+	_step_attack(attack, 0.6, false)
+	attack.apply_state(snapshot)
+	_expect(
+		attack.state == expected_state
+		and is_equal_approx(attack.state_elapsed, expected_elapsed),
+		"attack capture_state -> run the swing -> apply_state rewinds the phase"
+	)
+
+	attack.abort_to_ready()
+	_expect(attack.state == VehicleAttack.State.READY, "abort returns to ready")
+	_target.global_position = Vector3(0.0, 0.35, 3000.0)
+	attack.queue_free()
 
 
 ## With a world-fixed camera yaw of 0 (how the UE boom was configured), stick up
@@ -1091,53 +1887,59 @@ func _check_scene_wiring() -> void:
 	car.global_position = Vector3(0.0, 0.35, -3000.0)
 
 	var driver: PlayerVehicleDriver = null
-	var skill: BrakeDashSkill = null
+	var attack: VehicleAttack = null
 	var adjudicator: ImpactAdjudicator = null
 	for child in car.get_children():
 		if child is PlayerVehicleDriver:
 			driver = child
-		elif child is BrakeDashSkill:
-			skill = child
+		elif child is VehicleAttack:
+			attack = child
 		elif child is ImpactAdjudicator:
 			adjudicator = child
 	var combat := VehicleCombat.find_for(car)
 
 	_expect(driver != null, "vehicle scene has a driver")
-	_expect(skill != null, "vehicle scene has a brake-dash skill")
+	_expect(attack != null, "vehicle scene has an attack node")
 	_expect(combat != null, "vehicle scene has a combat node")
 	_expect(adjudicator != null, "vehicle scene has an impact adjudicator")
 
 	_expect(
-		driver != null and driver.skill == skill,
-		"driver.skill resolves - without it the dash button does nothing"
+		driver != null and driver.attack == attack,
+		"driver.attack resolves - without it the attack button does nothing"
 	)
 	_expect(driver != null and driver.vehicle == car, "driver.vehicle resolves")
-	_expect(skill != null and skill.vehicle == car, "skill.vehicle resolves")
+	_expect(attack != null and attack.vehicle == car, "attack.vehicle resolves")
 	_expect(
-		combat != null and combat.skill == skill,
-		"combat.skill resolves - without it knockback cannot cancel a dash"
+		combat != null and combat.attack == attack,
+		"combat.attack resolves - without it knockback cannot interrupt a swing"
 	)
 	_expect(combat != null and combat.vehicle == car, "combat.vehicle resolves")
 	_expect(
 		adjudicator != null and adjudicator.vehicle == car, "adjudicator.vehicle resolves"
 	)
-	_expect(skill != null and skill.tuning != null, "skill tuning resource is assigned")
+	_expect(
+		attack != null and attack.tuning != null and attack.tuning.light != null,
+		"attack tuning resource and its light move are assigned"
+	)
+	# The momentum node must NOT be wired to the attack: the swat deliberately
+	# grants no momentum, unlike the dash it replaced.
+	var momentum_node: VehicleMomentum = null
+	for child in car.get_children():
+		if child is VehicleMomentum:
+			momentum_node = child
+	_expect(momentum_node != null, "vehicle scene has a momentum node")
 
-	# End to end: hold the device's skill button and confirm the car reacts.
-	if driver != null and skill != null:
+	# End to end: press the attack button and confirm the car swings.
+	if driver != null and attack != null:
 		driver.device = null
+		_expect(not attack.is_active(), "attack starts inactive")
+		attack.set_attack_input_pressed(true)
+		attack._physics_process(TICK)
 		_expect(
-			not skill.is_active(), "skill starts inactive"
+			attack.is_active(),
+			"pressing the attack button starts a swing on the very next tick"
 		)
-		for i in 30:
-			skill.set_skill_input_pressed(true)
-			skill._physics_process(TICK)
-			car._physics_process(TICK)
-		_expect(
-			skill.is_active() and car.external_velocity_control,
-			"holding the skill button drives the car into the dash sequence"
-		)
-		skill.abort_to_ready()
+		attack.abort_to_ready()
 
 	car.queue_free()
 
@@ -1254,14 +2056,14 @@ func _check_charge_feel() -> void:
 	car.global_position = Vector3(0.0, 0.35, -4500.0)
 
 	var feel: VehicleFeel = null
-	var skill: BrakeDashSkill = null
+	var attack: VehicleAttack = null
 	for child in car.get_children():
 		if child is VehicleFeel:
 			feel = child
-		elif child is BrakeDashSkill:
-			skill = child
-	if feel == null or skill == null:
-		_expect(false, "vehicle scene exposes feel and skill for the charge check")
+		elif child is VehicleAttack:
+			attack = child
+	if feel == null or attack == null:
+		_expect(false, "vehicle scene exposes feel and attack for the charge check")
 		car.queue_free()
 		return
 
@@ -1269,53 +2071,71 @@ func _check_charge_feel() -> void:
 	feel.tuning.enable_engine_vibration = false
 	feel.tuning.enable_acceleration_deform = false
 
-	# Not charging: no wiggle at all.
-	skill.state = BrakeDashSkill.State.READY
+	# The charge layer is driven by the hold toward the HEAVY, so it needs a heavy
+	# configured to read anything at all. With none, hold_alpha is pinned to 0 --
+	# which is itself the first thing worth checking, since the light swat must
+	# not wiggle.
+	attack.tuning = attack.tuning.duplicate()
+	attack.tuning.heavy = null
+	attack.set_attack_input_pressed(true)
+	attack._press_seconds = 10.0
+	var no_heavy: Dictionary = feel._charge_swing()
+	_expect(
+		is_zero_approx(no_heavy["yaw"]) and no_heavy["offset"].is_zero_approx(),
+		"no charge wiggle when there is no heavy to hold toward"
+	)
+
+	var heavy := AttackMove.new()
+	attack.tuning.heavy = heavy
+
+	# Button up: no wiggle.
+	attack.set_attack_input_pressed(false)
 	var idle: Dictionary = feel._charge_swing()
 	_expect(
 		is_zero_approx(idle["yaw"]) and idle["offset"].is_zero_approx(),
-		"no charge wiggle while the skill is idle"
+		"no charge wiggle while the button is up"
 	)
 
-	# Early charge versus full charge: both the rate and the throw must grow.
-	skill.state = BrakeDashSkill.State.CHARGING
-	skill.current_charge_alpha = 0.1
+	# Early hold versus full hold: both the rate and the throw must grow.
+	attack.set_attack_input_pressed(true)
+	attack._press_seconds = attack.tuning.hold_seconds_for_heavy * 0.1
 	feel._charge_phase = 0.0
 	feel._charge_anticipation(0.25)
 	var early_phase := feel._charge_phase
 
-	skill.current_charge_alpha = 1.0
+	attack._press_seconds = attack.tuning.hold_seconds_for_heavy
 	feel._charge_phase = 0.0
 	feel._charge_anticipation(0.25)
 	var late_phase := feel._charge_phase
 	_expect(
 		late_phase > early_phase * 2.0,
-		"the wiggle speeds up as the charge fills (%.2f -> %.2f rad)" % [early_phase, late_phase]
+		"the wiggle speeds up as the hold fills (%.2f -> %.2f rad)" % [early_phase, late_phase]
 	)
 
-	# Peak swing magnitude across a full wiggle cycle, low charge vs full charge.
-	var early_swing := _peak_swing(feel, skill, 0.15)
-	var late_swing := _peak_swing(feel, skill, 1.0)
+	# Peak swing magnitude across a full wiggle cycle, low hold vs full hold.
+	var early_swing := _peak_swing(feel, attack, 0.15)
+	var late_swing := _peak_swing(feel, attack, 1.0)
 	_expect(
 		late_swing > early_swing * 2.0,
-		"the tail swings wider as the charge fills (%.4f -> %.4f m)"
+		"the tail swings wider as the hold fills (%.4f -> %.4f m)"
 		% [early_swing, late_swing]
 	)
 
 	# And the anticipation squash compresses the length axis.
-	skill.current_charge_alpha = 1.0
+	attack._press_seconds = attack.tuning.hold_seconds_for_heavy
 	feel._charge_phase = 0.0
 	var squash: Vector3 = feel._charge_anticipation(0.0)
 	_expect(
 		squash.z < 0.0 and squash.x > 0.0,
-		"charging compresses the length and widens the body (%v)" % squash
+		"holding compresses the length and widens the body (%v)" % squash
 	)
 
+	attack.set_attack_input_pressed(false)
 	car.queue_free()
 
 
-func _peak_swing(feel: VehicleFeel, skill: BrakeDashSkill, alpha: float) -> float:
-	skill.current_charge_alpha = alpha
+func _peak_swing(feel: VehicleFeel, attack: VehicleAttack, alpha: float) -> float:
+	attack._press_seconds = attack.tuning.hold_seconds_for_heavy * alpha
 	feel._charge_phase = 0.0
 	var peak := 0.0
 	for i in 120:
@@ -1503,21 +2323,24 @@ func _check_momentum() -> void:
 		]
 	)
 
-	# A dash is the committed move, so it forces the top tier outright.
+	# Nothing forces the top tier any more. The brake-dash used to; the light
+	# attack that replaced it deliberately grants no momentum, so a parked car
+	# swinging must stay at LOW -- otherwise a stationary player would be as
+	# dangerous to collide with as one at full speed.
 	_reset()
-	var skill := _make_skill()
-	momentum.skill = skill
-	skill.state = BrakeDashSkill.State.DASHING
+	var attack := _make_attack()
+	_vehicle.velocity = Vector3.ZERO
 	momentum.tier = MomentumTier.Value.LOW
 	momentum._time_in_tier = 10.0
+	_step_attack_once(attack, true)
 	_settle_momentum(momentum, 20)
 	_expect(
-		momentum.tier == MomentumTier.Value.HIGH,
-		"a dash forces the top tier even from a standstill (%s)"
+		momentum.tier == MomentumTier.Value.LOW,
+		"swinging from a standstill grants no momentum (%s)"
 		% MomentumTier.name_of(momentum.tier)
 	)
-	skill.state = BrakeDashSkill.State.READY
-	skill.queue_free()
+	attack.abort_to_ready()
+	attack.queue_free()
 
 	momentum.queue_free()
 
@@ -1556,63 +2379,76 @@ func _check_contest() -> void:
 	var closing_setup := func() -> void:
 		a.velocity = Vector3(0.0, 0.0, 10.0)
 		b.velocity = Vector3(0.0, 0.0, -10.0)
-		combat_a.health = combat_a.tuning.max_health
-		combat_b.health = combat_b.tuning.max_health
+		# revive, not a health assignment: it also clears a knockback left running
+		# by the previous sub-case, which is what these now assert on.
+		combat_a.revive()
+		combat_b.revive()
 		ClashArbiter._pair_cooldowns.clear()
 		ClashArbiter._resolved_this_frame.clear()
 		ClashArbiter._snapshot.clear()
 
-	# Higher momentum wins outright and takes nothing.
+	# Higher momentum plows through: it is handed no reactions at all, while the
+	# loser is shoved and spun. With collision damage gone that is the whole of
+	# what a contest decides, so it is read off knockback rather than health.
 	closing_setup.call()
 	momentum_a.tier = MomentumTier.Value.HIGH
 	momentum_b.tier = MomentumTier.Value.LOW
 	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
-	var loser_damage := combat_b.tuning.max_health - combat_b.health
+	_expect(not combat_a.is_knocked_back(), "the higher-momentum car is not shoved")
+	_expect(combat_b.is_knocked_back(), "the lower-momentum car is shoved")
 	_expect(
-		is_equal_approx(combat_a.health, combat_a.tuning.max_health),
-		"the higher-momentum car takes nothing (%.1f lost)"
-		% (combat_a.tuning.max_health - combat_a.health)
+		is_equal_approx(combat_b.health, combat_b.tuning.max_health),
+		"a 20 m/s head-on takes no health (%.1f lost)"
+		% (combat_b.tuning.max_health - combat_b.health)
 	)
-	_expect(loser_damage > 0.0, "the lower-momentum car takes the hit (%.1f)" % loser_damage)
+	var loser_knockback := combat_b.knockback_remaining
 
 	# Reversing who reports the contact must change nothing.
 	closing_setup.call()
 	ClashArbiter.report(b, a, Vector3.BACK, a.global_position)
-	_record(
-		"loser damage, contact reported by the other car",
-		combat_b.tuning.max_health - combat_b.health,
-		"hp",
-		loser_damage,
-		0.001
-	)
 	_expect(
-		is_equal_approx(combat_a.health, combat_a.tuning.max_health),
-		"the winner is still untouched when the loser reports the contact"
+		not combat_a.is_knocked_back() and combat_b.is_knocked_back(),
+		"the same car loses when the loser reports the contact"
+	)
+	_record(
+		"loser knockback, contact reported by the other car",
+		combat_b.knockback_remaining, "s", loser_knockback, 0.001
 	)
 
-	# Equal momentum is a clash: both pay, neither is spared.
+	# Equal momentum is a clash: both are shoved, neither is spared.
 	closing_setup.call()
 	momentum_b.tier = MomentumTier.Value.HIGH
 	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
-	var clash_a := combat_a.tuning.max_health - combat_a.health
-	var clash_b := combat_b.tuning.max_health - combat_b.health
-	_expect(clash_a > 0.0 and clash_b > 0.0, "an equal-momentum clash damages both cars")
-	_record("clash damage symmetry", clash_a, "hp", clash_b, 0.001)
 	_expect(
-		clash_a < loser_damage,
-		"a clash costs each side less than losing outright (%.1f vs %.1f)"
-		% [clash_a, loser_damage]
+		combat_a.is_knocked_back() and combat_b.is_knocked_back(),
+		"an equal-momentum clash shoves both cars"
+	)
+	_record(
+		"clash knockback symmetry", combat_a.knockback_remaining, "s",
+		combat_b.knockback_remaining, 0.001
 	)
 
 	# One resolution per pair per frame, however many times it is reported.
 	closing_setup.call()
+	var resolutions := [0]
+	var count_resolution := func(
+		_first: ArcadeVehicle,
+		_second: ArcadeVehicle,
+		_winner: ArcadeVehicle,
+		_outcome: ClashArbiter.Outcome,
+		_closing: float,
+		_at: Vector3
+	) -> void:
+		resolutions[0] += 1
+	ClashArbiter.contest_resolved.connect(count_resolution)
 	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
-	var after_first := combat_a.health
 	ClashArbiter.report(b, a, Vector3.BACK, a.global_position)
 	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
+	ClashArbiter.contest_resolved.disconnect(count_resolution)
 	_expect(
-		is_equal_approx(combat_a.health, after_first),
-		"repeat reports in the same frame resolve the pair only once"
+		resolutions[0] == 1,
+		"repeat reports in the same frame resolve the pair only once (%d)"
+		% resolutions[0]
 	)
 
 	ClashArbiter._pair_cooldowns.clear()
@@ -1662,11 +2498,26 @@ func _check_impact_fx() -> void:
 	adjudicator.tuning = load("res://resources/tuning/impact_default.tres")
 	_vehicle.add_child(adjudicator)
 
+	# Built before the fx nodes: ImpactFx auto-finds its attack in _ready, and
+	# _make_attack also clears any a previous check left behind.
+	var attack := _make_attack()
+	var target_attack := VehicleAttack.new()
+	target_attack.vehicle = _target
+	target_attack.tuning = load("res://resources/tuning/attack_default.tres")
+	_target.add_child(target_attack)
+
 	var fx := ImpactFx.new()
 	fx.vehicle = _vehicle
 	fx.adjudicator = adjudicator
 	fx.tuning = load("res://resources/tuning/impact_fx_default.tres").duplicate()
 	_vehicle.add_child(fx)
+
+	# The car that took the swat has to deform on its own mesh, which means its
+	# own ImpactFx -- the attacker reaches across to it.
+	var target_fx := ImpactFx.new()
+	target_fx.vehicle = _target
+	target_fx.tuning = fx.tuning
+	_target.add_child(target_fx)
 
 	# Car-on-car effects come off the contest signal now, not impact_dealt: the
 	# arbiter re-emits impact_dealt for the debug readout, and handling both
@@ -1692,6 +2543,86 @@ func _check_impact_fx() -> void:
 		"a heavy hit spawns visual effects (%d new nodes)" % (get_child_count() - before)
 	)
 
+	# A landed swat reads like a hit. Announced only on the attacker, so one
+	# emphasis is dosed without a once-per-event guard.
+	HitStop.cancel()
+	rig.trauma = 0.0
+	var contact := Vector3(0.0, 0.35, -100.0)
+	var swat := ImpactEvent.new()
+	swat.attacker = _vehicle
+	swat.target = _target
+	swat.tier = ImpactTier.Value.LIGHT
+	swat.position = contact
+	before = get_child_count()
+	var glints_before := _clank_glints()
+	attack.swing_connected.emit(swat)
+	_expect(
+		_clank_glints() == glints_before,
+		"a landed swat does not clank -- that is reserved for a draw"
+	)
+	_record(
+		"swat freeze",
+		HitStop.freeze_remaining,
+		"s",
+		fx.tuning.light_freeze * fx.tuning.swing_emphasis_scale,
+		0.001
+	)
+	_expect(
+		is_equal_approx(rig.trauma, fx.tuning.light_trauma * fx.tuning.swing_emphasis_scale),
+		"a landed swat shakes the camera (trauma %.2f)" % rig.trauma
+	)
+	_expect(
+		get_child_count() > before,
+		"a landed swat spawns visual effects (%d new nodes)" % (get_child_count() - before)
+	)
+
+	# A draw has its own beat: a longer freeze than the swat, a clank glint, and
+	# this car's slash held where it met the other one.
+	HitStop.cancel()
+	rig.trauma = 0.0
+	var slash := SwingArc.spawn(
+		self, _vehicle, Vector3.FORWARD, attack.tuning.light, 0.15, 1.0, fx.color, fx.tuning
+	)
+	slash.elapsed = 0.04
+	var progress_at_draw := slash.sweep_progress()
+	before = get_child_count()
+	glints_before = _clank_glints()
+	attack.swing_clashed.emit(_target, contact)
+	_record("draw freeze", HitStop.freeze_remaining, "s", fx.tuning.clash_freeze, 0.001)
+	_expect(
+		fx.tuning.clash_freeze > fx.tuning.light_freeze * fx.tuning.swing_emphasis_scale,
+		"a draw freezes longer than a landed swat"
+	)
+	_expect(_clank_glints() == glints_before + 1, "a draw spawns its clank glint")
+	slash._process(0.05)
+	_record(
+		"slash progress after a draw", slash.sweep_progress(), "", progress_at_draw, 0.001
+	)
+	slash.free()
+	_expect(
+		rig.trauma > fx.tuning.light_trauma,
+		"a clash shakes harder than a landed swat (%.2f)" % rig.trauma
+	)
+	_expect(
+		get_child_count() > before,
+		"a clash spawns visual effects (%d new nodes)" % (get_child_count() - before)
+	)
+
+	# swing_clashed fires on both cars, so the global beat has to be dosed once.
+	# The higher instance id stands down, which is _target here because _vehicle
+	# was built first.
+	HitStop.cancel()
+	rig.trauma = 0.0
+	target_attack.swing_clashed.emit(_vehicle, contact)
+	_expect(
+		not HitStop.is_active(),
+		"the second car in a clash does not freeze time again"
+	)
+	_expect(
+		is_zero_approx(rig.trauma),
+		"the second car in a clash does not shake the camera again (%.2f)" % rig.trauma
+	)
+
 	# A wall scrape must shake a little but never freeze the match.
 	HitStop.cancel()
 	rig.trauma = 0.0
@@ -1708,7 +2639,12 @@ func _check_impact_fx() -> void:
 	)
 
 	HitStop.cancel()
-	fx.queue_free()
+	# freed rather than queued: the suite runs inside one frame, and a lingering
+	# ImpactFx or VehicleAttack still answers the static find_for lookups.
+	target_fx.free()
+	target_attack.free()
+	fx.free()
+	attack.free()
 	adjudicator.queue_free()
 	rig.queue_free()
 
@@ -1835,25 +2771,25 @@ func _check_prediction_groundwork() -> void:
 		"vehicle capture_state -> mutate -> apply_state restores exactly"
 	)
 
-	# 3. Skill state round-trips, including mid-charge.
-	var skill := _make_skill()
+	# 3. Attack state round-trips, including mid-swing.
+	var attack := _make_attack()
 	_reset()
-	_drive(2.0, 1.0, 0.0, Vector3.FORWARD)
-	_step_skill(skill, 0.45, true, Vector3.FORWARD)
+	_step_attack_once(attack, true)
 	_expect(
-		skill.state == BrakeDashSkill.State.CHARGING,
-		"skill is mid-charge before the snapshot (%d)" % skill.state
+		attack.state == VehicleAttack.State.STARTUP,
+		"attack is mid-swing before the snapshot (%d)" % attack.state
 	)
-	var skill_snapshot := skill.capture_state()
-	var expected_charge := skill.current_charge_seconds
+	var attack_snapshot := attack.capture_state()
+	var expected_phase := attack.state
 
-	_step_skill(skill, 0.8, false, Vector3.FORWARD)
-	skill.apply_state(skill_snapshot)
+	_step_attack(attack, 0.8, false)
+	attack.apply_state(attack_snapshot)
 	_expect(
-		skill.state == BrakeDashSkill.State.CHARGING
-		and is_equal_approx(skill.current_charge_seconds, expected_charge),
-		"skill capture_state -> fire the dash -> apply_state rewinds to mid-charge"
+		attack.state == expected_phase,
+		"attack capture_state -> finish the swing -> apply_state rewinds mid-swing"
 	)
+	attack.abort_to_ready()
+	attack.queue_free()
 
 	# 4. The one that matters: replay determinism. Same state plus same inputs
 	# must reproduce the same result, or prediction can never reconcile.
@@ -1886,8 +2822,6 @@ func _check_prediction_groundwork() -> void:
 		and is_equal_approx(first_pass["yaw"], second_pass["yaw"]),
 		"replay reproduces velocity and heading too"
 	)
-
-	skill.queue_free()
 
 
 ## Applies a scripted input sequence through the same path the driver uses.
@@ -2079,29 +3013,45 @@ func _check_feel() -> void:
 		% feel._impact_local_dir
 	)
 
-	# Dash pop scales with charge.
-	feel._on_dash_started(Vector3.FORWARD, 1.0, 42.0)
-	var full_charge_strength := feel._dash_strength
-	feel._on_dash_started(Vector3.FORWARD, 0.0, 26.0)
+	# The swing pop fires when the cone goes live, and a heavy pops harder than
+	# a light.
+	var feel_attack := VehicleAttack.new()
+	feel_attack.vehicle = car
+	feel.attack = feel_attack
+	feel_attack.current_kind = VehicleAttack.Kind.HEAVY
+	feel._on_attack_state_changed(VehicleAttack.State.ACTIVE, VehicleAttack.State.STARTUP)
+	var heavy_strength := feel._swing_strength
+	feel_attack.current_kind = VehicleAttack.Kind.LIGHT
+	feel._on_attack_state_changed(VehicleAttack.State.ACTIVE, VehicleAttack.State.STARTUP)
 	_expect(
-		feel._dash_strength < full_charge_strength,
-		"a short charge pops less than a full one (%.2f vs %.2f)"
-		% [feel._dash_strength, full_charge_strength]
+		feel._swing_strength < heavy_strength,
+		"a light swat pops less than a heavy (%.2f vs %.2f)"
+		% [feel._swing_strength, heavy_strength]
 	)
 
-	# And the dash stretch runs along the length axis, not uniformly.
-	feel._on_dash_started(Vector3.FORWARD, 1.0, 42.0)
-	feel._process(TICK * 3.0)
-	var dash_scale := feel._dash_scale(0.0)
+	# Startup must NOT pop -- the stretch reads as the swat connecting.
+	feel._swing_elapsed = -1.0
+	feel._on_attack_state_changed(VehicleAttack.State.STARTUP, VehicleAttack.State.READY)
 	_expect(
-		dash_scale.z > 0.0 and dash_scale.x < 0.0,
-		"the dash stretches length and squashes width (%v)" % dash_scale
+		feel._swing_elapsed < 0.0,
+		"the wind-up does not fire the pop; only the live cone does"
 	)
+
+	# And the swing stretch runs along the length axis, not uniformly.
+	feel._on_attack_state_changed(VehicleAttack.State.ACTIVE, VehicleAttack.State.STARTUP)
+	feel._process(TICK * 3.0)
+	var swing_scale := feel._swing_scale(0.0)
+	_expect(
+		swing_scale.z > 0.0 and swing_scale.x < 0.0,
+		"the swing stretches length and squashes width (%v)" % swing_scale
+	)
+	feel_attack.free()
+	feel.attack = null
 
 	# The point of the rework: a hit must make the car BIGGER. Shrinking read as
 	# the car losing rather than as it landing a hit.
 	feel._impact_elapsed = -1.0
-	feel._dash_elapsed = -1.0
+	feel._swing_elapsed = -1.0
 	feel.play_impact(12.0, Vector3.BACK)
 	var peak := Vector3.ONE
 	for i in 12:
@@ -2127,7 +3077,7 @@ func _check_feel() -> void:
 	# Engine idle: a continuous wobble that stays inside its configured ceiling.
 	feel.tuning.enable_engine_vibration = true
 	feel.tuning.enable_acceleration_deform = false
-	feel._dash_elapsed = -1.0
+	feel._swing_elapsed = -1.0
 	feel._impact_elapsed = -1.0
 	var lowest := 2.0
 	var highest := 0.0

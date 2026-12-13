@@ -117,8 +117,9 @@ func get_grip() -> float:
 	return 1.0 if Input.is_joy_button_pressed(device_id, JOY_BUTTON_LEFT_SHOULDER) else 0.0
 
 
-## Brake-dash: Space, or the west face button (X on an Xbox pad).
-func is_skill_pressed() -> bool:
+## Light attack: Space, or the west face button (X on an Xbox pad). Held state --
+## VehicleAttack does its own edge detection and measures hold time for the heavy.
+func is_attack_pressed() -> bool:
 	if is_keyboard():
 		return Input.is_physical_key_pressed(KEY_SPACE)
 	return Input.is_joy_button_pressed(device_id, JOY_BUTTON_X)

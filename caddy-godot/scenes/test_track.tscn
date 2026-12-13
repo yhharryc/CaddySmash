@@ -71,11 +71,11 @@ fov = 90.0
 script = ExtResource("4_debug_draw")
 vehicle = NodePath("../Vehicle")
 
-[node name="DebugHUD" type="CanvasLayer" parent="." node_paths=PackedStringArray("vehicle", "camera_rig", "skill", "combat", "target_combat")]
+[node name="DebugHUD" type="CanvasLayer" parent="." node_paths=PackedStringArray("vehicle", "camera_rig", "attack", "combat", "target_combat")]
 script = ExtResource("5_debug_hud")
 vehicle = NodePath("../Vehicle")
 camera_rig = NodePath("../CameraRig")
-skill = NodePath("../Vehicle/Skill")
+attack = NodePath("../Vehicle/Attack")
 combat = NodePath("../Vehicle/Combat")
 target_combat = NodePath("../TargetVehicle/Combat")
 
