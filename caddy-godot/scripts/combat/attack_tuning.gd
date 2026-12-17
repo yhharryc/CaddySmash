@@ -32,6 +32,16 @@ extends Resource
 ## which is identical while every car shares one tuning resource.
 @export_enum("None", "Light", "Medium", "Heavy") var clash_reaction_tier: int = 2
 
+@export_group("Hitstun")
+## No new swing while this car is being shoved by a knockback (light hits,
+## crashes, wall bounces, clashes). Getting hit already cancels a swing in
+## progress; this stops one starting again until the shove ends.
+@export var lock_during_knockback: bool = true
+## No new swing while staggered, for its input lock (Combat tab, *_stagger_input_lock).
+@export var lock_during_stagger: bool = true
+# A press made during the lock is buffered like any other, so it still fires if
+# the lock ends within Input Buffer Seconds of it.
+
 @export_group("Trigger")
 ## Light fires on PRESS, so a swat costs no input latency. Holding past this is
 ## what asks for the heavy, which means a heavy is always preceded by its light.

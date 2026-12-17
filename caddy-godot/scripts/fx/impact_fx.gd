@@ -95,7 +95,7 @@ func _on_contest_resolved(
 	var lost := not is_clash and vehicle != winner
 
 	# Losing, or trading blows, deforms the body far more than winning does.
-	if feel != null:
+	if feel != null and feel.tuning.pulse_on_car_collisions:
 		var strength := closing_speed
 		if not is_clash and not lost:
 			strength *= 0.35
@@ -106,14 +106,14 @@ func _on_contest_resolved(
 	if vehicle != first:
 		return
 
-	if tuning.enable_hit_stop:
+	if tuning.enable_hit_stop and tuning.collision_hit_stop:
 		# A clash is the heaviest moment in the game: nobody won, both are hurt.
 		var freeze := tuning.heavy_freeze * (1.35 if is_clash else 1.0)
 		var slow := tuning.heavy_slow * (1.3 if is_clash else 1.0)
 		HitStop.request(freeze, slow, tuning.slow_scale)
-	if tuning.enable_screen_shake:
+	if tuning.enable_screen_shake and tuning.collision_screen_shake:
 		_shake(tuning.heavy_trauma * (1.2 if is_clash else 1.0))
-	if tuning.enable_vfx:
+	if tuning.enable_vfx and tuning.collision_vfx:
 		var tint := _winner_color(winner) if not is_clash else tuning.shockwave_color
 		ImpactVfx.shockwave(_fx_parent(), position, tint, 1.0)
 		ImpactVfx.spark_burst(_fx_parent(), position, tuning.spark_color, 1.0)

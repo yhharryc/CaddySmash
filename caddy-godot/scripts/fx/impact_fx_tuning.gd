@@ -10,6 +10,16 @@ extends Resource
 @export var enable_screen_shake: bool = true
 @export var enable_vfx: bool = true
 
+@export_group("Car collision - two cars running into each other")
+# These gate the car-on-car crash only. Swats, swing clashes and wall hits keep
+# following the Master switches above, which still turn crashes off as well.
+# The body squash a crash gives each car lives in the Feel tab, by the pulse.
+## The shockwave ring and sparks where the cars met.
+@export var collision_vfx: bool = true
+## The freeze and slow-motion tail.
+@export var collision_hit_stop: bool = true
+@export var collision_screen_shake: bool = true
+
 @export_group("Freeze - seconds of near-stopped time")
 @export var light_freeze: float = 0.03
 @export var medium_freeze: float = 0.06

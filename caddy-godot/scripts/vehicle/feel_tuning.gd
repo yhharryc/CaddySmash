@@ -36,6 +36,9 @@ extends Resource
 @export_group("Impact pulse")
 ## UE bEnableImpactPulse.
 @export var enable_impact_pulse: bool = true
+## Off: two cars running into each other no longer squash either body. Swats
+## and wall hits still pulse; Enable Impact Pulse above turns off all of them.
+@export var pulse_on_car_collisions: bool = true
 ## UE ImpactPulseDuration 0.28.
 @export var impact_pulse_duration: float = 0.34
 ## UE ImpactNormalSpeedForMaxPulse 1200 cm/s.

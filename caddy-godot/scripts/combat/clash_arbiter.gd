@@ -13,6 +13,15 @@ extends Node
 ## the same for both sides no matter who reports the contact, so closing speed is
 ## a property of the crash rather than of the tick order.
 ##
+## The same goes for when the result lands. A contact is found partway through
+## the frame, during whichever car's move notices it, and a shove applied there
+## moved the hit car that same frame only if it had not moved yet -- i.e. only
+## if its player number was higher. So contacts are queued and resolved at the
+## top of the next frame, before any car moves, from the snapshot of the frame
+## they happened in. Every reaction starts on the same tick, one after contact,
+## whatever the order. Tier and slip are snapshotted alongside velocity for the
+## same reason: read mid-frame, they depend on whose momentum node ran first.
+##
 ## What a contest decides, now that collisions deal no damage, is who gets
 ## shoved: the higher momentum tier plows through untouched while the lower one
 ## is knocked back and spun, and equal tiers shove each other apart. The damage
@@ -57,21 +66,26 @@ signal contest_resolved(
 
 ## Vehicle instance id -> velocity at the start of this physics frame.
 var _snapshot: Dictionary = {}
+## Vehicle instance id -> momentum tier at the start of this physics frame.
+var _tier_snapshot: Dictionary = {}
+## Vehicle instance id -> lateral slip (m/s) at the start of this physics frame.
+var _slip_snapshot: Dictionary = {}
 ## Pair key -> seconds remaining before that pair may resolve again.
 var _pair_cooldowns: Dictionary = {}
-## Pair keys already resolved this frame.
+## Pair keys already reported this frame.
 var _resolved_this_frame: Dictionary = {}
+## Contacts reported this frame, waiting for resolve_pending().
+var _pending: Array[Dictionary] = []
 
 
 func _ready() -> void:
 	# Ahead of everything: drivers sit at -10, skills -5, combat -4, cars 0.
-	# The snapshot has to be taken before any of them can move a car.
+	# Pending contests resolve and the snapshot is taken before any of them can
+	# move a car.
 	process_physics_priority = -100
 
 
 func _physics_process(delta: float) -> void:
-	_resolved_this_frame.clear()
-
 	for key in _pair_cooldowns.keys():
 		var remaining: float = _pair_cooldowns[key] - delta
 		if remaining <= 0.0:
@@ -79,11 +93,23 @@ func _physics_process(delta: float) -> void:
 		else:
 			_pair_cooldowns[key] = remaining
 
+	# Last frame's contacts, against last frame's snapshot -- so before retaking it.
+	resolve_pending()
+	_resolved_this_frame.clear()
+
 	_snapshot.clear()
+	_tier_snapshot.clear()
+	_slip_snapshot.clear()
 	for node in get_tree().get_nodes_in_group(VEHICLE_GROUP):
 		var car := node as ArcadeVehicle
-		if car != null:
-			_snapshot[car.get_instance_id()] = car.velocity
+		if car == null:
+			continue
+		var id := car.get_instance_id()
+		_snapshot[id] = car.velocity
+		var momentum := momentum_for(car)
+		if momentum != null:
+			_tier_snapshot[id] = momentum.tier
+			_slip_snapshot[id] = momentum.slip()
 
 
 ## Velocity the car had before anything moved this frame. Falls back to its
@@ -106,7 +132,9 @@ func is_pair_ready(a: ArcadeVehicle, b: ArcadeVehicle) -> bool:
 	return not _pair_cooldowns.has(pair_key(a, b))
 
 
-## Called by whichever car noticed the contact. Safe to call from both.
+## Called by whichever car noticed the contact. Safe to call from both. Queues
+## the contact; it is scored and applied by resolve_pending() at the top of the
+## next frame -- see the header.
 func report(
 	reporter: ArcadeVehicle, other: ArcadeVehicle, normal: Vector3, position: Vector3
 ) -> void:
@@ -131,6 +159,42 @@ func report(
 	if contact_normal.is_zero_approx():
 		return
 
+	_pending.append({
+		"key": key,
+		"reporter": reporter,
+		"other": other,
+		"normal": contact_normal,
+		"position": position,
+	})
+
+
+## Scores and applies every queued contact. Runs from _physics_process before
+## the new snapshot is taken; public so tests that step by hand can flush.
+func resolve_pending() -> void:
+	if _pending.is_empty():
+		return
+	var queued := _pending
+	_pending = []
+	for contact in queued:
+		var reporter: Variant = contact["reporter"]
+		var other: Variant = contact["other"]
+		# A car freed or removed between the contact and now has nothing to apply to.
+		if not is_instance_valid(reporter) or not is_instance_valid(other):
+			continue
+		if not (reporter as ArcadeVehicle).is_inside_tree() or not (other as ArcadeVehicle).is_inside_tree():
+			continue
+		_resolve_contact(
+			reporter, other, contact["normal"], contact["position"], contact["key"]
+		)
+
+
+func _resolve_contact(
+	reporter: ArcadeVehicle,
+	other: ArcadeVehicle,
+	contact_normal: Vector3,
+	position: Vector3,
+	key: String
+) -> void:
 	# The whole point: both velocities come from the same pre-movement snapshot.
 	var closing := _closing_speed(reporter, other, contact_normal)
 
@@ -182,7 +246,8 @@ func _is_sliding(car: ArcadeVehicle) -> bool:
 	var momentum := momentum_for(car)
 	if momentum == null:
 		return car.is_drifting
-	return momentum.slip() >= momentum.tuning.slip_for_bump
+	var slip: float = _slip_snapshot.get(car.get_instance_id(), momentum.slip())
+	return slip >= momentum.tuning.slip_for_bump
 
 
 func _resolve(
@@ -193,8 +258,8 @@ func _resolve(
 	closing: float,
 	position: Vector3
 ) -> void:
-	var a_tier := tier_of(a)
-	var b_tier := tier_of(b)
+	var a_tier := _tier_at_frame_start(a)
+	var b_tier := _tier_at_frame_start(b)
 
 	if a_tier == b_tier:
 		# Equal momentum: nobody wins, both are shoved, both spin out.
@@ -260,6 +325,15 @@ func _apply(
 func tier_of(car: ArcadeVehicle) -> MomentumTier.Value:
 	var momentum := momentum_for(car)
 	return momentum.tier if momentum != null else MomentumTier.Value.LOW
+
+
+## The tier the contest is settled on: as it stood before anything moved this
+## frame, falling back to the live tier when there is no snapshot (first frame,
+## or a test that steps by hand).
+func _tier_at_frame_start(car: ArcadeVehicle) -> MomentumTier.Value:
+	if car == null:
+		return MomentumTier.Value.LOW
+	return _tier_snapshot.get(car.get_instance_id(), tier_of(car))
 
 
 func momentum_for(car: ArcadeVehicle) -> VehicleMomentum:

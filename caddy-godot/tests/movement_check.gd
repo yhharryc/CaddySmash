@@ -124,6 +124,7 @@ func _run() -> void:
 		"_check_control_lock",
 		"_check_wall_glide",
 		"_check_attack",
+		"_check_hitstun_lock",
 		"_check_swing_clash",
 		"_check_swing_arc",
 		"_check_wall_bounce",
@@ -147,6 +148,7 @@ func _run() -> void:
 		"_check_contest",
 		"_check_hit_stop",
 		"_check_impact_fx",
+		"_check_collision_fx_toggles",
 		"_check_handling_presets",
 		"_check_prediction_groundwork",
 		"_check_tuning_panel",
@@ -1264,6 +1266,117 @@ func _step_attack_once(attack: VehicleAttack, held: bool, throttle := 0.0) -> vo
 	_vehicle.set_brake_reverse_input(0.0)
 	attack._physics_process(TICK)
 	_vehicle._physics_process(TICK)
+
+
+## Getting hit keeps a car from swinging until the shove (and the stagger's input
+## lock) is over, each behind its own switch. Attack before combat each tick,
+## the in-game physics priority order.
+func _check_hitstun_lock() -> void:
+	_reset()
+	var attack := _make_attack()
+	# Duplicated: the .tres is shared by every check in the suite.
+	attack.tuning = attack.tuning.duplicate()
+	var combat := _install_combat(_vehicle)
+
+	var step := func(held: bool) -> void:
+		attack.set_attack_input_pressed(held)
+		attack._physics_process(TICK)
+		combat._physics_process(TICK)
+	var fresh := func() -> void:
+		combat.revive()
+		attack.abort_to_ready()
+		attack.cooldown_remaining = 0.0
+		step.call(false)
+	var shove := func() -> void:
+		var impact := ImpactEvent.new()
+		impact.target = _vehicle
+		impact.tier = ImpactTier.Value.LIGHT
+		impact.knockback_direction = Vector3.BACK
+		impact.apply_knockback = true
+		impact.apply_stagger = false
+		combat.receive_impact(impact)
+	var stagger := func() -> void:
+		var impact := ImpactEvent.new()
+		impact.target = _vehicle
+		impact.tier = ImpactTier.Value.LIGHT
+		impact.normal = Vector3.FORWARD
+		impact.apply_knockback = false
+		impact.apply_stagger = true
+		combat.receive_impact(impact)
+
+	# Pressing during the shove starts nothing, for the whole shove.
+	fresh.call()
+	shove.call()
+	_expect(combat.is_knocked_back(), "the test impact shoves the car")
+	_expect(attack.is_in_hitstun(), "a shoved car reports hitstun")
+	step.call(true)
+	var swung_while_shoved := attack.state != VehicleAttack.State.READY
+	var guard := 0
+	while combat.is_knocked_back() and guard < 120:
+		step.call(true)
+		swung_while_shoved = swung_while_shoved or attack.state != VehicleAttack.State.READY
+		guard += 1
+	_expect(not swung_while_shoved, "no swing starts while being shoved")
+	_expect(not attack.is_in_hitstun(), "hitstun ends with the shove")
+
+	# Once it is over, a fresh press swings at once.
+	step.call(false)
+	step.call(true)
+	_expect(
+		attack.state != VehicleAttack.State.READY,
+		"a press after the shove swings straight away (%d)" % attack.state
+	)
+
+	# A press just before the shove ends is buffered, not dropped.
+	fresh.call()
+	shove.call()
+	guard = 0
+	while combat.knockback_remaining > 2.5 * TICK and guard < 120:
+		step.call(false)
+		guard += 1
+	step.call(true)
+	var buffered_swing := false
+	for i in 8:
+		step.call(false)
+		buffered_swing = buffered_swing or attack.state != VehicleAttack.State.READY
+	_expect(buffered_swing, "a press near the end of the shove fires when it ends")
+
+	# The switch off restores the old behaviour: swing out of the shove.
+	fresh.call()
+	attack.tuning.lock_during_knockback = false
+	shove.call()
+	step.call(true)
+	_expect(
+		combat.is_knocked_back() and attack.state != VehicleAttack.State.READY,
+		"with Lock During Knockback off, a shoved car can swing"
+	)
+	attack.tuning.lock_during_knockback = true
+
+	# Stagger has its own switch.
+	fresh.call()
+	stagger.call()
+	_expect(combat.is_staggered(), "the test impact staggers the car")
+	step.call(true)
+	_expect(
+		attack.state == VehicleAttack.State.READY,
+		"no swing starts while staggered (%d)" % attack.state
+	)
+	fresh.call()
+	attack.tuning.lock_during_stagger = false
+	stagger.call()
+	step.call(true)
+	_expect(
+		combat.is_staggered() and attack.state != VehicleAttack.State.READY,
+		"with Lock During Stagger off, a staggered car can swing"
+	)
+
+	# Freed now, not queued: the suite runs in one frame and later checks look
+	# these up with find_for.
+	combat.revive()
+	_vehicle.remove_child(combat)
+	combat.free()
+	_vehicle.remove_child(attack)
+	attack.free()
 
 
 ## Faces the attacker down -Z and puts a live target `distance` away at `angle`
@@ -2387,6 +2500,37 @@ func _check_contest() -> void:
 		ClashArbiter._pair_cooldowns.clear()
 		ClashArbiter._resolved_this_frame.clear()
 		ClashArbiter._snapshot.clear()
+		ClashArbiter._tier_snapshot.clear()
+		ClashArbiter._slip_snapshot.clear()
+		ClashArbiter._pending.clear()
+
+	# A contact is only queued when reported. Applying it mid-frame moved the hit
+	# car that frame only if it had not moved yet -- a player-number bias -- so
+	# every contest lands together at the top of the next frame instead.
+	closing_setup.call()
+	momentum_a.tier = MomentumTier.Value.HIGH
+	momentum_b.tier = MomentumTier.Value.LOW
+	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
+	_expect(
+		not combat_b.is_knocked_back(),
+		"a reported contact is not applied mid-frame"
+	)
+	ClashArbiter.resolve_pending()
+	_expect(combat_b.is_knocked_back(), "it is applied when the pending contests resolve")
+
+	# The tier the contest is settled on is the one snapshotted at frame start,
+	# not whatever a momentum node that already ran this frame changed it to.
+	closing_setup.call()
+	ClashArbiter._tier_snapshot[a.get_instance_id()] = MomentumTier.Value.LOW
+	ClashArbiter._tier_snapshot[b.get_instance_id()] = MomentumTier.Value.HIGH
+	momentum_a.tier = MomentumTier.Value.HIGH
+	momentum_b.tier = MomentumTier.Value.LOW
+	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
+	ClashArbiter.resolve_pending()
+	_expect(
+		combat_a.is_knocked_back() and not combat_b.is_knocked_back(),
+		"the contest uses the frame-start tiers, not ones changed mid-frame"
+	)
 
 	# Higher momentum plows through: it is handed no reactions at all, while the
 	# loser is shoved and spun. With collision damage gone that is the whole of
@@ -2395,6 +2539,7 @@ func _check_contest() -> void:
 	momentum_a.tier = MomentumTier.Value.HIGH
 	momentum_b.tier = MomentumTier.Value.LOW
 	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
+	ClashArbiter.resolve_pending()
 	_expect(not combat_a.is_knocked_back(), "the higher-momentum car is not shoved")
 	_expect(combat_b.is_knocked_back(), "the lower-momentum car is shoved")
 	_expect(
@@ -2407,6 +2552,7 @@ func _check_contest() -> void:
 	# Reversing who reports the contact must change nothing.
 	closing_setup.call()
 	ClashArbiter.report(b, a, Vector3.BACK, a.global_position)
+	ClashArbiter.resolve_pending()
 	_expect(
 		not combat_a.is_knocked_back() and combat_b.is_knocked_back(),
 		"the same car loses when the loser reports the contact"
@@ -2420,6 +2566,7 @@ func _check_contest() -> void:
 	closing_setup.call()
 	momentum_b.tier = MomentumTier.Value.HIGH
 	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
+	ClashArbiter.resolve_pending()
 	_expect(
 		combat_a.is_knocked_back() and combat_b.is_knocked_back(),
 		"an equal-momentum clash shoves both cars"
@@ -2445,6 +2592,7 @@ func _check_contest() -> void:
 	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
 	ClashArbiter.report(b, a, Vector3.BACK, a.global_position)
 	ClashArbiter.report(a, b, Vector3.BACK, a.global_position)
+	ClashArbiter.resolve_pending()
 	ClashArbiter.contest_resolved.disconnect(count_resolution)
 	_expect(
 		resolutions[0] == 1,
@@ -2543,6 +2691,12 @@ func _check_impact_fx() -> void:
 		get_child_count() > before,
 		"a heavy hit spawns visual effects (%d new nodes)" % (get_child_count() - before)
 	)
+
+	# Everything below runs with the car-collision switches off, so each swat,
+	# draw and wall expectation also proves those switches leave them alone.
+	fx.tuning.collision_vfx = false
+	fx.tuning.collision_hit_stop = false
+	fx.tuning.collision_screen_shake = false
 
 	# A landed swat reads like a hit. Announced only on the attacker, so one
 	# emphasis is dosed without a once-per-event guard.
@@ -2647,6 +2801,130 @@ func _check_impact_fx() -> void:
 	fx.free()
 	attack.free()
 	adjudicator.queue_free()
+	rig.queue_free()
+
+
+## The car-collision switches mute a crash completely -- shockwave, sparks,
+## freeze, shake and both cars' squash -- while a wall hit keeps its own. Built
+## from the real vehicle scene so the Feel and ImpactFx wiring is the shipped one.
+## (The swat and draw staying untouched is covered in _check_impact_fx.)
+func _check_collision_fx_toggles() -> void:
+	HitStop.cancel()
+
+	var rig := VehicleCameraRig.new()
+	var camera := Camera3D.new()
+	camera.name = "Camera3D"
+	rig.add_child(camera)
+	rig.tuning = CameraTuning.new()
+	add_child(rig)
+
+	var scene := load("res://scenes/vehicle.tscn") as PackedScene
+	var cars: Array[ArcadeVehicle] = []
+	var feels: Array[VehicleFeel] = []
+	# Duplicated because the .tres files are shared by every car in the suite.
+	var feel_tuning: FeelTuning = null
+	var fx_tuning: ImpactFxTuning = null
+	for i in 2:
+		var car := scene.instantiate() as ArcadeVehicle
+		add_child(car)
+		car.global_position = Vector3(float(i) * 3.0, 0.35, -5000.0)
+		cars.append(car)
+		for child in car.get_children():
+			if child is VehicleFeel:
+				if feel_tuning == null:
+					feel_tuning = (child as VehicleFeel).tuning.duplicate()
+					feel_tuning.enable_engine_vibration = false
+				(child as VehicleFeel).tuning = feel_tuning
+				feels.append(child)
+			elif child is ImpactFx:
+				if fx_tuning == null:
+					fx_tuning = (child as ImpactFx).tuning.duplicate()
+				(child as ImpactFx).tuning = fx_tuning
+	_expect(feels.size() == 2 and fx_tuning != null, "vehicle scene has Feel and ImpactFx")
+	if feels.size() != 2 or fx_tuning == null:
+		for car in cars:
+			car.free()
+		rig.queue_free()
+		return
+
+	var contact := Vector3(1.5, 0.35, -5000.0)
+	var crash := func() -> void:
+		HitStop.cancel()
+		rig.trauma = 0.0
+		for feel in feels:
+			feel._impact_elapsed = -1.0
+			feel._impact_strength = 0.0
+		ClashArbiter.contest_resolved.emit(
+			cars[0], cars[1], cars[0], ClashArbiter.Outcome.DECIDED, 20.0, contact
+		)
+	var pulsing := func(feel: VehicleFeel) -> bool:
+		return feel._impact_elapsed >= 0.0
+
+	fx_tuning.collision_vfx = false
+	fx_tuning.collision_hit_stop = false
+	fx_tuning.collision_screen_shake = false
+	feel_tuning.pulse_on_car_collisions = false
+
+	var before := get_child_count()
+	crash.call()
+	_expect(not HitStop.is_active(), "collision hit stop off: a crash does not freeze time")
+	_expect(
+		is_zero_approx(rig.trauma),
+		"collision shake off: a crash does not shake the camera (%.2f)" % rig.trauma
+	)
+	_expect(
+		get_child_count() == before,
+		"collision vfx off: a crash spawns no shockwave or sparks (%d new nodes)"
+		% (get_child_count() - before)
+	)
+	_expect(
+		not pulsing.call(feels[0]) and not pulsing.call(feels[1]),
+		"collision pulse off: neither car squashes from the contest"
+	)
+
+	# The raw blocking collision reaches Feel separately from the contest.
+	var bump := VehicleCollisionEvent.new()
+	bump.target_is_vehicle = true
+	bump.normal_impact_speed = 12.0
+	bump.normal = Vector3.BACK
+	bump.position = contact
+	cars[0].blocking_collision.emit(bump)
+	_expect(
+		not pulsing.call(feels[0]),
+		"collision pulse off: the raw car bump does not squash the body either"
+	)
+
+	# Walls are not crashes: they keep their squash, shake and sparks.
+	rig.trauma = 0.0
+	before = get_child_count()
+	var wall := VehicleCollisionEvent.new()
+	wall.target_is_vehicle = false
+	wall.normal_impact_speed = 12.0
+	wall.normal = Vector3.BACK
+	wall.position = contact
+	cars[0].blocking_collision.emit(wall)
+	_expect(pulsing.call(feels[0]), "a wall hit still squashes with the collision pulse off")
+	_expect(rig.trauma > 0.0, "a wall hit still shakes with collision shake off")
+	_expect(get_child_count() > before, "a wall hit still sparks with collision vfx off")
+
+	# And back on, the same crash gets the full treatment again.
+	fx_tuning.collision_vfx = true
+	fx_tuning.collision_hit_stop = true
+	fx_tuning.collision_screen_shake = true
+	feel_tuning.pulse_on_car_collisions = true
+	before = get_child_count()
+	crash.call()
+	_expect(HitStop.is_active(), "collision hit stop on: a crash freezes time")
+	_expect(rig.trauma > 0.0, "collision shake on: a crash shakes the camera")
+	_expect(get_child_count() > before, "collision vfx on: a crash spawns its shockwave")
+	_expect(
+		pulsing.call(feels[0]) and pulsing.call(feels[1]),
+		"collision pulse on: both cars squash from the contest"
+	)
+
+	HitStop.cancel()
+	for car in cars:
+		car.free()
 	rig.queue_free()
 
 
@@ -2775,6 +3053,11 @@ func _check_prediction_groundwork() -> void:
 	# 3. Attack state round-trips, including mid-swing.
 	var attack := _make_attack()
 	_reset()
+	# An earlier check leaves this car's combat node mid-shove, and a shoved car
+	# cannot start a swing (AttackTuning.lock_during_knockback).
+	var leftover_combat := VehicleCombat.find_for(_vehicle)
+	if leftover_combat != null:
+		leftover_combat.revive()
 	_step_attack_once(attack, true)
 	_expect(
 		attack.state == VehicleAttack.State.STARTUP,

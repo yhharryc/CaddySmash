@@ -127,6 +127,8 @@ func _build_outlines() -> void:
 
 ## Fired for walls as well as cars, so scraping a wall still registers physically.
 func _on_blocking_collision(event: VehicleCollisionEvent) -> void:
+	if event.target_is_vehicle and not tuning.pulse_on_car_collisions:
+		return
 	play_impact(event.normal_impact_speed, event.normal)
 
 

@@ -75,6 +75,7 @@ var _buffered_kind := Kind.LIGHT
 var _buffer_remaining := 0.0
 var _already_hit: Array[ArcadeVehicle] = []
 var _bounced_this_swing := false
+var _combat_node: VehicleCombat
 
 
 func _ready() -> void:
@@ -171,7 +172,35 @@ func hurtbox_padding() -> float:
 
 
 func can_trigger_now() -> bool:
-	return _tuning().enable_attack and state == State.READY and cooldown_remaining <= 0.0001
+	return (
+		_tuning().enable_attack
+		and state == State.READY
+		and cooldown_remaining <= 0.0001
+		and not is_in_hitstun()
+	)
+
+
+## True while being hit keeps this car from starting a swing: shoved by a
+## knockback or locked by a stagger, each behind its own switch in AttackTuning.
+## Read off VehicleCombat rather than mirrored here, so the lock always matches
+## the shove and stagger as they stand -- including the reactions the host
+## replays on an online client's own car.
+func is_in_hitstun() -> bool:
+	var combat := _combat()
+	if combat == null:
+		return false
+	var config := _tuning()
+	return (
+		(config.lock_during_knockback and combat.is_knocked_back())
+		or (config.lock_during_stagger and combat.is_staggered())
+	)
+
+
+## Cached because can_trigger_now runs every tick a buffered press is waiting.
+func _combat() -> VehicleCombat:
+	if _combat_node == null or not is_instance_valid(_combat_node):
+		_combat_node = VehicleCombat.find_for(vehicle)
+	return _combat_node
 
 
 ## 0..1 toward the heavy threshold, for the feel layer's wind-up. Stays 0 when no
